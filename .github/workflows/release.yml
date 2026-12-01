@@ -129,10 +129,20 @@ jobs:
         with:
           name: release-patch
 
+      # verify ran third-party code (pip packages, PlatformIO, library build
+      # scripts) with write access to its tree, so only the files a release is
+      # meant to change may come through to the write token.
       - name: Apply the release diff
         run: |
           git apply --index --binary release.patch
           rm release.patch
+          allowed='^(library\.json|library\.properties|examples/[^/]+/platformio\.ini|src/generated/meshtastic/[^/]+\.pb\.(h|cpp)|protobufs)$'
+          unexpected=$(git diff --cached --name-only | grep -Ev "$allowed" || true)
+          if [ -n "$unexpected" ]; then
+            echo "::error::the release diff touches files a release never changes"
+            printf '%s\n' "$unexpected"
+            exit 1
+          fi
           git --no-pager diff --cached --stat
 
       - name: Commit, tag and push

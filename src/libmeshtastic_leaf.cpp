@@ -13,16 +13,17 @@ static volatile bool radioIrqFlag = false;
 static void onRadioIrq() { radioIrqFlag = true; }
 
 libmeshtastic_leaf::libmeshtastic_leaf()
-    : phy_(nullptr), pkiKeyLookup_(nullptr), receiveCallback_(nullptr),
-      initialized_(false), rxLen_(0), rxPending_(false), lastRssi_(0),
-      lastSnr_(0.0f), reliableBroadcastAttempts_(3),
-      reliableUnicastAttempts_(5), sendAcks_(true), nodeNum_(0),
-      hasPublicKey_(false),
+    : phy_(nullptr), channelSet_(false), channelNamed_(false),
+      pkiKeyLookup_(nullptr), receiveCallback_(nullptr), initialized_(false),
+      rxLen_(0), rxPending_(false), lastRssi_(0), lastSnr_(0.0f),
+      reliableBroadcastAttempts_(3), reliableUnicastAttempts_(5),
+      sendAcks_(true), signing_(true), nodeNum_(0), hasPublicKey_(false),
       nodeInfoIntervalMsec_(DEFAULT_NODE_INFO_SECS * 1000UL),
       nextNodeInfoMsec_(0), lastSendResult_(SendResult::OK),
-      dutyCycleLimit_(100.0f), carrierSense_(true), cwMin_(3), cwMax_(8),
-      slotTimeMsec_(0), txState_(TxState::IDLE), txLen_(0), txAirtimeMsec_(0),
-      backoffUntilMsec_(0), txDeadlineMsec_(0) {
+      dutyCycleLimit_(100.0f), dutyCycleSet_(false), carrierSense_(true),
+      cwMin_(3), cwMax_(8), slotTimeMsec_(0), txState_(TxState::IDLE),
+      txLen_(0), txId_(0), txAirtimeMsec_(0), backoffUntilMsec_(0),
+      txDeadlineMsec_(0) {
   memset(&pending_, 0, sizeof(pending_));
   memset(&ack_, 0, sizeof(ack_));
   memset(rxBuffer_, 0, sizeof(rxBuffer_));
@@ -48,23 +49,39 @@ bool libmeshtastic_leaf::begin(const MeshConfig &config, PhysicalLayer *phy) {
     nodeNum_ = MeshNodeId::nodeNumFromPublicKey(publicKey_, sizeof(publicKey_));
   }
 
-  setDefaultChannel();
+  // A channel set before begin() stands; falling back to the public one here
+  // would send everything under a published key. An unnamed channel is called
+  // after the preset, which is only known now.
+  if (!channelSet_) {
+    setDefaultChannel();
+  } else if (!channelNamed_) {
+    channel_.rename(resolveChannelName(""));
+  }
 
   if (!applyRfConfig()) {
     return false;
   }
 
-  slotTimeMsec_ = computeSlotTimeMsec();
-  // The node number is what makes two nodes back off differently; the radio
-  // and the clock only add to it where they can.
-  uint8_t noise[16];
+  slotTimeMsec_ = MeshRegion::slotTimeMsec(
+      config_.radio.preset, MeshRegion::isWideLoRa(config_.radio.region));
+
+  // Radio noise for the pool. Where the Crypto library has no hardware
+  // generator it is the only entropy there is, unless the sketch stirred some
+  // in, and a radio without a noise source reads back zeros. Running on
+  // without any would make packet ids, and so cipher nonces, repeat each boot.
+  uint8_t noise[32];
   for (uint8_t i = 0; i < sizeof(noise); i++) {
-    noise[i] = (uint8_t)phy_->random(0, 255);
+    noise[i] = phy_->randomByte();
   }
   stirEntropy(noise, sizeof(noise));
+  memset(noise, 0, sizeof(noise));
+  if (!hasEntropy()) {
+    return false;
+  }
 
-  rng_.seed(nodeNum_ ^ (uint32_t)millis() ^
-            (uint32_t)phy_->random(0, INT32_MAX));
+  // The node number is what makes two nodes back off differently; the pool
+  // only adds to it.
+  rng_.seed(nodeNum_ ^ randomUint32());
   airtime_.reset(millis());
   history_.clear();
   stopRetransmission();
@@ -73,8 +90,11 @@ bool libmeshtastic_leaf::begin(const MeshConfig &config, PhysicalLayer *phy) {
   nextNodeInfoMsec_ = millis() + 15000;
   txState_ = TxState::IDLE;
 
-  const RegionInfo *region = MeshRegion::getRegion(config_.radio.region);
-  dutyCycleLimit_ = region ? region->dutyCycle : 100.0f;
+  // The region's limit, unless the application set its own.
+  if (!dutyCycleSet_) {
+    const RegionInfo *region = MeshRegion::getRegion(config_.radio.region);
+    dutyCycleLimit_ = region ? region->dutyCycle : 100.0f;
+  }
 
   radioIrqFlag = false;
   phy_->setPacketReceivedAction(onRadioIrq);
@@ -102,14 +122,12 @@ bool libmeshtastic_leaf::applyRfConfig() {
     return false;
   }
 
-  // An explicit frequency wins, then an explicit one-based slot, otherwise the
-  // region picks a slot from the channel name.
+  // An explicit frequency wins, then a one-based slot the band has, otherwise
+  // the region's own rule: its pinned slot, or a hash of the channel name.
   float freq = rf.frequency;
   if (freq <= 0.0f) {
-    freq = rf.channelNum > 0 ? MeshRegion::getFrequencyForSlot(
-                                   rf.region, rf.preset, rf.channelNum)
-                             : MeshRegion::getFrequency(rf.region, rf.preset,
-                                                        channel_.getName());
+    freq = MeshRegion::getFrequency(rf.region, rf.preset, channel_.getName(),
+                                    rf.channelNum);
   }
   freq += rf.frequencyOffset;
   if (phy_->setFrequency(freq) != RADIOLIB_ERR_NONE) {
@@ -145,8 +163,13 @@ void libmeshtastic_leaf::end() {
 }
 
 bool libmeshtastic_leaf::setChannel(const uint8_t *psk, size_t pskLen,
-                                    const char *name) {
-  const bool ok = channel_.setChannel(psk, pskLen, resolveChannelName(name));
+                                    const char *name, bool aead) {
+  const bool ok =
+      channel_.setChannel(psk, pskLen, resolveChannelName(name), aead);
+  if (ok) {
+    channelSet_ = true;
+    channelNamed_ = name != nullptr && name[0] != '\0';
+  }
   if (ok && initialized_) {
     applyRfConfig();
   }
@@ -274,27 +297,42 @@ uint32_t libmeshtastic_leaf::sendPacket(PacketHeader &header,
     return 0;
   }
 
-  // A first contact NodeInfo without a signature is dropped, and a node known
-  // to sign is expected to keep signing what it can.
-  uint8_t signature[64];
-  const uint8_t *sig = nullptr;
-  if (MeshPayloadCodec::isSignablePortNum(portNum) && pki_.hasPrivateKey() &&
-      pki_.signPayload(header.from, header.id, portNum, payload, len,
-                       signature)) {
-    sig = signature;
-  }
+  const bool pki = usePKI && remotePubKey != nullptr;
 
   uint8_t dataMsg[MAX_ENCRYPTED_PAYLOAD];
   size_t dataMsgLen;
   if (!MeshPayloadCodec::encodeDataMessage(portNum, payload, len, dataMsg,
-                                           dataMsgLen, requestId, sig)) {
+                                           dataMsgLen, requestId)) {
     return 0;
+  }
+
+  // Signed as the firmware's Balanced and Strict policies sign, and only when
+  // the signature still fits: one that does not would break a packet that is
+  // deliverable unsigned. PKI and an AES-CCM channel authenticate the packet
+  // already, so neither is signed.
+  if (signing_ && !pki && !channel_.isAEAD() && pki_.hasPrivateKey() &&
+      MeshPayloadCodec::isSignable(portNum, header.to) &&
+      dataMsgLen + XEDDSA_SIGNATURE_FIELD_LEN <= MAX_ENCRYPTED_PAYLOAD) {
+    SignedFields fields = {};
+    fields.from = header.from;
+    fields.id = header.id;
+    fields.to = header.to;
+    fields.portnum = (uint32_t)portNum;
+    fields.requestId = requestId;
+    uint8_t signature[XEDDSA_SIGNATURE_SIZE];
+    if (pki_.signPacket(fields, payload, len, signature) &&
+        !MeshPayloadCodec::encodeDataMessage(
+            portNum, payload, len, dataMsg, dataMsgLen, requestId, signature) &&
+        !MeshPayloadCodec::encodeDataMessage(portNum, payload, len, dataMsg,
+                                             dataMsgLen, requestId)) {
+      return 0;
+    }
   }
 
   uint8_t txBuffer[MAX_LORA_PAYLOAD_LEN];
   size_t txLen;
 
-  if (usePKI && remotePubKey != nullptr) {
+  if (pki) {
     if (!MeshPacketCodec::encodePacketPKI(header, dataMsg, dataMsgLen, pki_,
                                           remotePubKey, txBuffer, txLen)) {
       return 0;
@@ -320,6 +358,7 @@ uint32_t libmeshtastic_leaf::sendPacket(PacketHeader &header,
 
   memcpy(txBuffer_, txBuffer, txLen);
   txLen_ = txLen;
+  txId_ = header.id;
   txAirtimeMsec_ = airMsec;
   if (header.wantAck()) {
     startRetransmission(txBuffer, txLen, header.id, header.to, airMsec);
@@ -330,20 +369,6 @@ uint32_t libmeshtastic_leaf::sendPacket(PacketHeader &header,
   lastSendResult_ = SendResult::OK;
 
   return header.id;
-}
-
-uint32_t libmeshtastic_leaf::computeSlotTimeMsec() const {
-  const bool wide = MeshRegion::isWideLoRa(config_.radio.region);
-  const ModemParams p = MeshRegion::getModemParams(config_.radio.preset, wide);
-
-  // Propagation, Tx/Rx turnaround and MAC processing, per the firmware.
-  const float overheadMsec = 0.2f + 0.4f + 7.0f;
-  const float symbolMsec = (float)(1UL << p.sf) / p.bw;
-
-  if (wide) {
-    return (uint32_t)((4 + (2 * p.sf + 3) / 32) * symbolMsec + overheadMsec);
-  }
-  return (uint32_t)(2.5f * symbolMsec + overheadMsec);
 }
 
 uint32_t libmeshtastic_leaf::computeBackoffMsec() {
@@ -427,6 +452,12 @@ libmeshtastic_leaf::retransmissionDelayMsec(uint32_t airtimeMsec) const {
 void libmeshtastic_leaf::startRetransmission(const uint8_t *frame, size_t len,
                                              PacketId id, NodeNum to,
                                              uint32_t airtimeMsec) {
+  // Recorded even without retries, so the ack can still be matched and its
+  // proof checked.
+  pending_.id = id;
+  pending_.to = to;
+  pending_.attemptsLeft = 0;
+
   const uint8_t attempts = (to == BROADCAST_ADDR) ? reliableBroadcastAttempts_
                                                   : reliableUnicastAttempts_;
   if (attempts <= 1 || len > sizeof(pending_.buffer)) {
@@ -435,8 +466,6 @@ void libmeshtastic_leaf::startRetransmission(const uint8_t *frame, size_t len,
 
   memcpy(pending_.buffer, frame, len);
   pending_.len = len;
-  pending_.id = id;
-  pending_.to = to;
   pending_.airtimeMsec = airtimeMsec;
   pending_.attemptsLeft = attempts - 1;
   pending_.nextTxMsec = millis() + retransmissionDelayMsec(airtimeMsec);
@@ -453,10 +482,20 @@ void libmeshtastic_leaf::deferPendingAck(uint32_t airtimeMsec) {
 }
 
 void libmeshtastic_leaf::serviceRetransmission() {
-  if (pending_.attemptsLeft == 0 || txState_ != TxState::IDLE) {
+  if (pending_.attemptsLeft == 0) {
     return;
   }
   if ((int32_t)(millis() - pending_.nextTxMsec) < 0) {
+    return;
+  }
+  if (txState_ != TxState::IDLE) {
+    // The previous copy is still waiting for the channel or on the air, so an
+    // answer cannot have come yet. Give it a full window rather than firing
+    // the moment it lands, as firmware 2.8.3 does.
+    if (txId_ == pending_.id) {
+      pending_.nextTxMsec =
+          millis() + retransmissionDelayMsec(pending_.airtimeMsec);
+    }
     return;
   }
   if (dutyCycleLimit_ < 100.0f) {
@@ -472,6 +511,7 @@ void libmeshtastic_leaf::serviceRetransmission() {
 
   memcpy(txBuffer_, pending_.buffer, pending_.len);
   txLen_ = pending_.len;
+  txId_ = pending_.id;
   txAirtimeMsec_ = pending_.airtimeMsec;
   backoffUntilMsec_ = millis() + computeBackoffMsec();
   txState_ = TxState::BACKOFF;
@@ -484,8 +524,19 @@ void libmeshtastic_leaf::serviceRetransmission() {
 // Runs on the raw header, before any decryption, so it also covers packets
 // this node has no key for.
 bool libmeshtastic_leaf::filterReceived(uint32_t nowMsec) {
+  // No whole header to judge; receive() reports it as too short.
+  if (rxLen_ < MESHTASTIC_HEADER_LENGTH) {
+    return false;
+  }
+
   PacketHeader header;
   MeshPacketCodec::unpackHeader(rxBuffer_, header);
+
+  // The firmware drops both unread. No sender is no packet, and an ack
+  // answering the broadcast address would be a broadcast every relay floods.
+  if (header.from == 0 || header.from == BROADCAST_ADDR) {
+    return true;
+  }
 
   // Hearing our own packet relayed proves it reached the mesh, which is the
   // implicit ack. The header alone identifies it.
@@ -496,7 +547,9 @@ bool libmeshtastic_leaf::filterReceived(uint32_t nowMsec) {
     return true;
   }
 
-  if (history_.wasSeen(header.from, header.id, nowMsec)) {
+  // Only looked up here. A packet is recorded once it decodes, so frames
+  // nobody can authenticate neither flush the table nor shadow a real packet.
+  if (history_.wasSeen(header.from, header.id, nowMsec, false)) {
     return true;
   }
 
@@ -554,8 +607,14 @@ uint32_t libmeshtastic_leaf::sendNodeInfo() {
   header.setHopLimit(config_.hopLimit);
   header.setHopStart(config_.hopLimit);
 
-  return sendPacket(header, meshtastic_PortNum_NODEINFO_APP, payload,
-                    payloadLen, 0, false, nullptr);
+  const uint32_t id = sendPacket(header, meshtastic_PortNum_NODEINFO_APP,
+                                 payload, payloadLen, 0, false, nullptr);
+  // The routine announcement is due a full interval after this one, rather
+  // than going out right behind it.
+  if (id != 0 && nodeInfoIntervalMsec_ != 0) {
+    nextNodeInfoMsec_ = millis() + nodeInfoIntervalMsec_;
+  }
+  return id;
 }
 
 // Announcing is the lowest priority transmission there is, so it only goes
@@ -574,11 +633,19 @@ void libmeshtastic_leaf::serviceNodeInfo() {
   nextNodeInfoMsec_ = millis() + nodeInfoIntervalMsec_;
 }
 
-void libmeshtastic_leaf::handleDecoded(const MeshPacket &packet) {
+void libmeshtastic_leaf::handleDecoded(MeshPacket &packet) {
   if (packet.portNum == meshtastic_PortNum_ROUTING_APP) {
-    if (pending_.attemptsLeft > 0 && packet.requestId == pending_.id &&
-        MeshPayloadCodec::isRoutingAck(packet.payload, packet.payloadLen)) {
+    bool isAck = false;
+    if (packet.requestId != 0 && packet.requestId == pending_.id &&
+        packet.header.to == nodeNum_ &&
+        MeshPayloadCodec::decodeRouting(packet.payload, packet.payloadLen,
+                                        isAck)) {
+      // A nak ends the wait as surely as an ack, as in the firmware: retrying
+      // into a refusal only burns airtime.
       stopRetransmission();
+      if (isAck) {
+        packet.ackProof = checkAckProof(packet);
+      }
     }
     return;
   }
@@ -586,6 +653,34 @@ void libmeshtastic_leaf::handleDecoded(const MeshPacket &packet) {
   if (sendAcks_ && packet.header.wantAck() && packet.header.to == nodeNum_) {
     queueAck(packet.header.from, packet.header.id);
   }
+}
+
+// Advisory, as in the firmware: the verdict is reported, and the ack has
+// stopped the retries whatever it says.
+AckProof libmeshtastic_leaf::checkAckProof(const MeshPacket &packet) {
+  // Only the node the packet went to can prove receipt. Any other node whose
+  // key we hold could mint a proof that checks out against its own key.
+  if (pending_.to == BROADCAST_ADDR || packet.header.from != pending_.to) {
+    return AckProof::ABSENT;
+  }
+
+  uint8_t claimed[ACK_PROOF_SIZE];
+  uint8_t routing[MAX_ENCRYPTED_PAYLOAD];
+  size_t routingLen = 0;
+  if (!MeshPayloadCodec::extractAckProof(packet.payload, packet.payloadLen,
+                                         claimed, routing, routingLen)) {
+    return AckProof::ABSENT;
+  }
+
+  uint8_t peerKey[32];
+  uint8_t expected[ACK_PROOF_SIZE];
+  if (pkiKeyLookup_ == nullptr || !pkiKeyLookup_(packet.header.from, peerKey) ||
+      !pki_.computeAckProof(peerKey, packet.header.from, packet.header.to,
+                            packet.requestId, routing, routingLen, expected)) {
+    return AckProof::NO_KEY;
+  }
+  return memcmp(claimed, expected, ACK_PROOF_SIZE) == 0 ? AckProof::VALID
+                                                        : AckProof::INVALID;
 }
 
 void libmeshtastic_leaf::queueAck(NodeNum to, PacketId requestId) {
@@ -617,10 +712,23 @@ bool libmeshtastic_leaf::serviceAck() {
   header.setHopLimit(config_.hopLimit);
   header.setHopStart(config_.hopLimit);
 
+  // Prove receipt where both ends hold PKI keys, whatever the original was
+  // encrypted with: the secret comes from X25519, not from the channel. A
+  // sender that cannot check it still takes the ack.
+  uint8_t peerKey[32];
+  uint8_t proof[ACK_PROOF_SIZE];
+  if (pki_.hasPrivateKey() && pkiKeyLookup_ != nullptr &&
+      pkiKeyLookup_(ack_.to, peerKey) &&
+      pki_.computeAckProof(peerKey, header.from, header.to, ack_.requestId,
+                           routing, routingLen, proof)) {
+    MeshPayloadCodec::appendAckProof(routing, routingLen, sizeof(routing),
+                                     proof);
+  }
+
   const PacketId requestId = ack_.requestId;
   ack_.queued = false;
 
-  return sendPacket(header, meshtastic_PortNum_ROUTING_APP, nullptr, 0,
+  return sendPacket(header, meshtastic_PortNum_ROUTING_APP, routing, routingLen,
                     requestId, false, nullptr) != 0;
 }
 
@@ -703,88 +811,76 @@ ReceiveResult libmeshtastic_leaf::receive(MeshPacket &packet) {
     return ReceiveResult::NO_PACKET;
   }
 
+  rxPending_ = false;
+  // Nothing from a previous packet survives into this one.
+  packet = MeshPacket();
+
+  const ReceiveResult result = decodeReceived(packet);
+  if (result != ReceiveResult::OK) {
+    // Nothing unauthenticated, and no plausible length, is left for a caller
+    // that skips the result.
+    packet = MeshPacket();
+    return result;
+  }
+
+  // Recorded only now that it has decoded; see filterReceived().
+  history_.wasSeen(packet.header.from, packet.header.id, millis());
+  handleDecoded(packet);
+  return ReceiveResult::OK;
+}
+
+ReceiveResult libmeshtastic_leaf::decodeReceived(MeshPacket &packet) {
   if (rxLen_ < MESHTASTIC_HEADER_LENGTH) {
-    rxPending_ = false;
     return ReceiveResult::TOO_SHORT;
   }
 
-  if (MeshPacketCodec::isPKIPacket(rxBuffer_, rxLen_)) {
-    if (pkiKeyLookup_ == nullptr) {
-      rxPending_ = false;
-      return ReceiveResult::PKI_KEY_UNKNOWN;
-    }
+  PacketHeader header;
+  MeshPacketCodec::unpackHeader(rxBuffer_, header);
 
-    PacketHeader tempHeader;
-    MeshPacketCodec::unpackHeader(rxBuffer_, tempHeader);
-
+  // Only the node a PKI packet is addressed to can decrypt it, and trying
+  // costs an X25519, so one for anybody else is not attempted.
+  ReceiveResult result = ReceiveResult::DECRYPT_FAILED;
+  const bool triedPki = header.isPKI() && header.to == nodeNum_;
+  if (triedPki) {
     uint8_t senderPubKey[32];
-    if (!pkiKeyLookup_(tempHeader.from, senderPubKey)) {
-      rxPending_ = false;
-      return ReceiveResult::PKI_KEY_UNKNOWN;
+    if (pkiKeyLookup_ == nullptr || !pkiKeyLookup_(header.from, senderPubKey)) {
+      result = ReceiveResult::PKI_KEY_UNKNOWN;
+    } else {
+      result = MeshPacketCodec::decodePacketPKI(rxBuffer_, rxLen_, pki_,
+                                                senderPubKey, packet);
     }
+  }
 
-    ReceiveResult result = MeshPacketCodec::decodePacketPKI(
-        rxBuffer_, rxLen_, pki_, senderPubKey, packet);
-
-    if (result == ReceiveResult::OK) {
-      packet.rxRssi = lastRssi_;
-      packet.rxSnr = lastSnr_;
-      packet.rxTime = millis();
-
-      meshtastic_PortNum portNum;
-      uint8_t innerPayload[MAX_ENCRYPTED_PAYLOAD];
-      size_t innerLen;
-      PacketId requestId = 0;
-      if (!MeshPayloadCodec::decodeDataMessage(
-              packet.payload, packet.payloadLen, portNum, innerPayload,
-              innerLen, &requestId, packet.signature, &packet.hasSignature)) {
-        rxPending_ = false;
-        return ReceiveResult::DECRYPT_FAILED;
-      }
-      packet.portNum = portNum;
-      packet.requestId = requestId;
-      memcpy(packet.payload, innerPayload, innerLen);
-      packet.payloadLen = innerLen;
-      handleDecoded(packet);
-    }
-
-    rxPending_ = false;
-    return result;
-  } else {
-    if (!MeshPacketCodec::matchesChannelHash(rxBuffer_, rxLen_,
-                                             channel_.getHash())) {
-      rxPending_ = false;
-      return ReceiveResult::DECRYPT_FAILED;
-    }
-
-    ReceiveResult result =
+  // A channel whose hash is zero looks like PKI in the header, so the channel
+  // gets its turn whenever the hash matches.
+  if (result != ReceiveResult::OK && header.channel == channel_.getHash()) {
+    const ReceiveResult viaChannel =
         MeshPacketCodec::decodePacket(rxBuffer_, rxLen_, channel_, packet);
-
-    if (result == ReceiveResult::OK) {
-      packet.rxRssi = lastRssi_;
-      packet.rxSnr = lastSnr_;
-      packet.rxTime = millis();
-
-      meshtastic_PortNum portNum;
-      uint8_t innerPayload[MAX_ENCRYPTED_PAYLOAD];
-      size_t innerLen;
-      PacketId requestId = 0;
-      if (!MeshPayloadCodec::decodeDataMessage(
-              packet.payload, packet.payloadLen, portNum, innerPayload,
-              innerLen, &requestId, packet.signature, &packet.hasSignature)) {
-        rxPending_ = false;
-        return ReceiveResult::DECRYPT_FAILED;
-      }
-      packet.portNum = portNum;
-      packet.requestId = requestId;
-      memcpy(packet.payload, innerPayload, innerLen);
-      packet.payloadLen = innerLen;
-      handleDecoded(packet);
+    if (viaChannel == ReceiveResult::OK || !triedPki) {
+      result = viaChannel;
     }
+  }
 
-    rxPending_ = false;
+  if (result != ReceiveResult::OK) {
     return result;
   }
+
+  packet.rxRssi = lastRssi_;
+  packet.rxSnr = lastSnr_;
+  packet.rxTime = millis();
+
+  // A one in 256 hash collision decrypts to noise that does not parse.
+  if (!MeshPayloadCodec::decodeDataMessage(packet.payload, packet.payloadLen,
+                                           packet)) {
+    return ReceiveResult::DECRYPT_FAILED;
+  }
+  // Portnum zero is what an empty payload decodes to, so a header with
+  // nothing after it gets this far on an AES-CTR channel without the key. The
+  // firmware drops it too.
+  if (packet.portNum == meshtastic_PortNum_UNKNOWN_APP) {
+    return ReceiveResult::DECRYPT_FAILED;
+  }
+  return ReceiveResult::OK;
 }
 
 void libmeshtastic_leaf::onReceive(PacketCallback callback) {

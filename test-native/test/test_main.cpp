@@ -12,9 +12,11 @@
 #include "MeshPayload.h"
 #include "MeshRandom.h"
 #include "MeshRegion.h"
+#include "MeshSigning.h"
 #include "MeshTypes.h"
 #include "generated/meshtastic/leafdata.pb.h"
 #include <pb_decode.h>
+#include <pb_encode.h>
 
 using namespace libmeshtastic_leaf;
 
@@ -344,22 +346,21 @@ TEST(airtime_survives_a_long_idle_gap) {
   ASSERT_EQ(air.txMsecLastHour(), 0u);
 }
 
-// Slot time drives the contention window. Mirrors computeSlotTimeMsec():
-// max(2.25, NUM_SYM_CAD + 0.5) * 2^SF / BW + 7.6 ms.
-static uint32_t slotTimeFor(ModemPreset preset) {
-  ModemParams p = MeshRegion::getModemParams(preset, false);
-  float symbolMsec = (float)(1UL << p.sf) / p.bw;
-  return (uint32_t)(2.5f * symbolMsec + 7.6f);
-}
-
 TEST(slot_time_long_fast) {
-  // SF11 at 250 kHz: symbol is 8.192 ms, so the slot is about 28 ms.
-  uint32_t slot = slotTimeFor(PRESET_LONG_FAST);
-  ASSERT_TRUE(slot >= 27 && slot <= 29);
+  // SF11 at 250 kHz: an 8.192 ms symbol, 4.5 of them for the four symbol CAD
+  // firmware 2.8.2 sizes the slot on, plus 7.6 ms, truncated.
+  ASSERT_EQ(MeshRegion::slotTimeMsec(PRESET_LONG_FAST, false), 44u);
 }
 
 TEST(slot_time_shorter_for_faster_preset) {
-  ASSERT_TRUE(slotTimeFor(PRESET_SHORT_FAST) < slotTimeFor(PRESET_LONG_FAST));
+  ASSERT_TRUE(MeshRegion::slotTimeMsec(PRESET_SHORT_FAST, false) <
+              MeshRegion::slotTimeMsec(PRESET_LONG_FAST, false));
+}
+
+TEST(slot_time_wide_lora) {
+  // SF11 at 812.5 kHz: 2.5206 ms symbols, 8 + 25/32 of them, plus 7.6 ms.
+  // Integer division made the 25/32 vanish before firmware 2.8.2.
+  ASSERT_EQ(MeshRegion::slotTimeMsec(PRESET_LONG_FAST, true), 29u);
 }
 
 TEST(preset_names_match_firmware) {
@@ -458,6 +459,9 @@ TEST(every_region_first_slot_inside_band) {
   const RegionInfo *regions = MeshRegion::getAllRegions(count);
   for (size_t i = 0; i < count; i++) {
     const RegionInfo &r = regions[i];
+    if (r.code == REGION_UNSET) {
+      continue;
+    }
     ModemParams p = MeshRegion::getModemParams(r.defaultPreset, r.wideLora);
     ASSERT_TRUE(r.numSlots(p.bw) > 0);
     float first = r.slotFrequency(0, p.bw);
@@ -488,6 +492,46 @@ TEST(eu_n_868_narrow_slots) {
   // 62.5 kHz padded to 83.3 kHz fits three slots in the 250 kHz band.
   const RegionInfo *eun = MeshRegion::getRegion(REGION_EU_N_868);
   ASSERT_EQ(eun->numSlots(62.5f), 3u);
+}
+
+// The slot rules of firmware 2.8.3's resolveFrequencySlot().
+
+TEST(unset_region_has_no_slots) {
+  // UNSET is no band, so it has no slots and sits on the first one.
+  const RegionInfo *unset = MeshRegion::getRegion(REGION_UNSET);
+  ASSERT_EQ(unset->numSlots(250.0f), 0u);
+  ASSERT_EQ(MeshRegion::getDefaultSlot(REGION_UNSET, PRESET_LONG_FAST, "x"),
+            0u);
+}
+
+TEST(explicit_slot_out_of_range_falls_back) {
+  // US LongFast has 104 slots. A slot past them is ignored and the channel
+  // name decides, rather than tuning outside the band.
+  const uint32_t hashed =
+      MeshRegion::getDefaultSlot(REGION_US, PRESET_LONG_FAST, "");
+  ASSERT_EQ(MeshRegion::resolveSlot(REGION_US, PRESET_LONG_FAST, "", 105),
+            hashed);
+  ASSERT_EQ(MeshRegion::resolveSlot(REGION_US, PRESET_LONG_FAST, "", 104),
+            103u);
+  ASSERT_EQ(MeshRegion::resolveSlot(REGION_US, PRESET_LONG_FAST, "", 0),
+            hashed);
+  ASSERT_TRUE(MeshRegion::getFrequencyForSlot(REGION_US, PRESET_LONG_FAST,
+                                              105) == 0.0f);
+  ASSERT_TRUE(MeshRegion::getFrequency(REGION_US, PRESET_LONG_FAST, "", 1) ==
+              MeshRegion::getFrequencyForSlot(REGION_US, PRESET_LONG_FAST, 1));
+}
+
+TEST(pinned_slot_beyond_a_wide_preset_falls_back) {
+  // ITU2_70CM pins slot 137 for 62.5 kHz. At 250 kHz the band holds only
+  // round(30 / 0.2875) = 104 slots, so the pin is skipped and the name hashed.
+  const RegionInfo *itu = MeshRegion::getRegion(REGION_ITU2_70CM);
+  ASSERT_EQ(itu->numSlots(250.0f), 104u);
+  ASSERT_EQ(MeshRegion::getDefaultSlot(REGION_ITU2_70CM, PRESET_LONG_FAST, ""),
+            MeshRegion::hashName("LongFast") % 104u);
+  // The preset it was planned for still gets the pin.
+  ASSERT_EQ(
+      MeshRegion::getDefaultSlot(REGION_ITU2_70CM, PRESET_NARROW_SLOW, "any"),
+      136u);
 }
 
 TEST(history_first_sighting_is_not_a_duplicate) {
@@ -568,14 +612,98 @@ TEST(ack_payload_round_trips) {
   uint8_t routing[256];
   size_t routingLen = 0;
   ASSERT_TRUE(MeshPayloadCodec::encodeRoutingAck(routing, routingLen));
-  ASSERT_TRUE(routingLen > 0);
-  ASSERT_TRUE(MeshPayloadCodec::isRoutingAck(routing, routingLen));
+  // error_reason NONE, set explicitly: the bytes the firmware's acks carry.
+  ASSERT_EQ(routingLen, 2u);
+  ASSERT_EQ(routing[0], 0x18);
+  ASSERT_EQ(routing[1], 0x00);
+  bool isAck = false;
+  ASSERT_TRUE(MeshPayloadCodec::decodeRouting(routing, routingLen, isAck));
+  ASSERT_TRUE(isAck);
+}
+
+TEST(empty_routing_reads_as_an_ack) {
+  // The firmware takes an empty Routing for success, so this does too.
+  bool isAck = false;
+  ASSERT_TRUE(MeshPayloadCodec::decodeRouting(nullptr, 0, isAck));
+  ASSERT_TRUE(isAck);
+}
+
+TEST(routing_error_is_a_nak) {
+  // error_reason MAX_RETRANSMIT (5): an answer, but not a success.
+  const uint8_t nak[] = {0x18, 0x05};
+  bool isAck = true;
+  ASSERT_TRUE(MeshPayloadCodec::decodeRouting(nak, sizeof(nak), isAck));
+  ASSERT_FALSE(isAck);
 }
 
 TEST(ack_is_not_confused_with_a_text_payload) {
   // A text message body is not a Routing ack.
   const uint8_t text[] = {'h', 'e', 'l', 'l', 'o'};
-  ASSERT_FALSE(MeshPayloadCodec::isRoutingAck(text, sizeof(text)));
+  bool isAck = false;
+  ASSERT_FALSE(MeshPayloadCodec::decodeRouting(text, sizeof(text), isAck));
+}
+
+TEST(ack_proof_appends_and_extracts) {
+  uint8_t routing[64];
+  size_t routingLen = 0;
+  ASSERT_TRUE(MeshPayloadCodec::encodeRoutingAck(routing, routingLen));
+  const uint8_t proof[ACK_PROOF_SIZE] = {1, 2, 3, 4, 5, 6, 7, 8};
+  ASSERT_TRUE(MeshPayloadCodec::appendAckProof(routing, routingLen,
+                                               sizeof(routing), proof));
+  // Field 4, length delimited, after the untouched Routing bytes.
+  ASSERT_EQ(routingLen, 2u + 2u + ACK_PROOF_SIZE);
+  ASSERT_EQ(routing[2], 0x22);
+  ASSERT_EQ(routing[3], ACK_PROOF_SIZE);
+
+  // Still an ack to a reader that ignores the proof.
+  bool isAck = false;
+  ASSERT_TRUE(MeshPayloadCodec::decodeRouting(routing, routingLen, isAck));
+  ASSERT_TRUE(isAck);
+
+  uint8_t got[ACK_PROOF_SIZE];
+  uint8_t rest[64];
+  size_t restLen = 0;
+  ASSERT_TRUE(MeshPayloadCodec::extractAckProof(routing, routingLen, got, rest,
+                                                restLen));
+  ASSERT_EQ(memcmp(got, proof, ACK_PROOF_SIZE), 0);
+  // What remains is exactly what the proof was computed over.
+  ASSERT_EQ(restLen, 2u);
+  ASSERT_EQ(rest[0], 0x18);
+  ASSERT_EQ(rest[1], 0x00);
+}
+
+TEST(ack_proof_found_ahead_of_other_fields) {
+  // The proof is cut out wherever it sits, not assumed to be last.
+  const uint8_t routing[] = {0x22, 0x08, 9, 9, 9, 9, 9, 9, 9, 9, 0x18, 0x00};
+  uint8_t got[ACK_PROOF_SIZE];
+  uint8_t rest[sizeof(routing)];
+  size_t restLen = 0;
+  ASSERT_TRUE(MeshPayloadCodec::extractAckProof(routing, sizeof(routing), got,
+                                                rest, restLen));
+  ASSERT_EQ(restLen, 2u);
+  ASSERT_EQ(rest[0], 0x18);
+  ASSERT_EQ(got[7], 9);
+}
+
+TEST(ack_proof_rejects_malformed) {
+  uint8_t got[ACK_PROOF_SIZE];
+  uint8_t rest[32];
+  size_t restLen = 0;
+
+  const uint8_t none[] = {0x18, 0x00};
+  ASSERT_FALSE(MeshPayloadCodec::extractAckProof(none, sizeof(none), got, rest,
+                                                 restLen));
+
+  // Seven bytes is not a near miss.
+  const uint8_t shortProof[] = {0x18, 0x00, 0x22, 0x07, 1, 2, 3, 4, 5, 6, 7};
+  ASSERT_FALSE(MeshPayloadCodec::extractAckProof(shortProof, sizeof(shortProof),
+                                                 got, rest, restLen));
+
+  // Two proofs would mean two verdicts.
+  const uint8_t twice[] = {0x22, 0x08, 1, 1, 1, 1, 1, 1, 1, 1,
+                           0x22, 0x08, 2, 2, 2, 2, 2, 2, 2, 2};
+  ASSERT_FALSE(MeshPayloadCodec::extractAckProof(twice, sizeof(twice), got,
+                                                 rest, restLen));
 }
 
 TEST(data_carries_the_request_id) {
@@ -589,15 +717,14 @@ TEST(data_carries_the_request_id) {
       meshtastic_PortNum_ROUTING_APP, routing, routingLen, data, dataLen,
       0x1234ABCDu));
 
-  meshtastic_PortNum portNum = meshtastic_PortNum_UNKNOWN_APP;
-  uint8_t payload[256];
-  size_t payloadLen = 0;
-  PacketId requestId = 0;
-  ASSERT_TRUE(MeshPayloadCodec::decodeDataMessage(
-      data, dataLen, portNum, payload, payloadLen, &requestId));
-  ASSERT_EQ(portNum, meshtastic_PortNum_ROUTING_APP);
-  ASSERT_EQ(requestId, 0x1234ABCDu);
-  ASSERT_TRUE(MeshPayloadCodec::isRoutingAck(payload, payloadLen));
+  MeshPacket packet;
+  ASSERT_TRUE(MeshPayloadCodec::decodeDataMessage(data, dataLen, packet));
+  ASSERT_EQ(packet.portNum, meshtastic_PortNum_ROUTING_APP);
+  ASSERT_EQ(packet.requestId, 0x1234ABCDu);
+  bool isAck = false;
+  ASSERT_TRUE(MeshPayloadCodec::decodeRouting(packet.payload, packet.payloadLen,
+                                              isAck));
+  ASSERT_TRUE(isAck);
 }
 
 TEST(data_portnum_is_not_hardcoded) {
@@ -608,12 +735,9 @@ TEST(data_portnum_is_not_hardcoded) {
   ASSERT_TRUE(MeshPayloadCodec::encodeDataMessage(
       meshtastic_PortNum_POSITION_APP, body, sizeof(body), data, dataLen));
 
-  meshtastic_PortNum portNum = meshtastic_PortNum_UNKNOWN_APP;
-  uint8_t payload[256];
-  size_t payloadLen = 0;
-  ASSERT_TRUE(MeshPayloadCodec::decodeDataMessage(data, dataLen, portNum,
-                                                  payload, payloadLen));
-  ASSERT_EQ(portNum, meshtastic_PortNum_POSITION_APP);
+  MeshPacket packet;
+  ASSERT_TRUE(MeshPayloadCodec::decodeDataMessage(data, dataLen, packet));
+  ASSERT_EQ(packet.portNum, meshtastic_PortNum_POSITION_APP);
 }
 
 TEST(request_id_defaults_to_zero) {
@@ -623,13 +747,52 @@ TEST(request_id_defaults_to_zero) {
   ASSERT_TRUE(MeshPayloadCodec::encodeDataMessage(
       meshtastic_PortNum_TEXT_MESSAGE_APP, body, sizeof(body), data, dataLen));
 
-  meshtastic_PortNum portNum = meshtastic_PortNum_UNKNOWN_APP;
-  uint8_t payload[256];
-  size_t payloadLen = 0;
-  PacketId requestId = 0xFFFFFFFFu;
-  ASSERT_TRUE(MeshPayloadCodec::decodeDataMessage(
-      data, dataLen, portNum, payload, payloadLen, &requestId));
-  ASSERT_EQ(requestId, 0u);
+  MeshPacket packet;
+  packet.requestId = 0xFFFFFFFFu;
+  ASSERT_TRUE(MeshPayloadCodec::decodeDataMessage(data, dataLen, packet));
+  ASSERT_EQ(packet.requestId, 0u);
+}
+
+TEST(data_envelope_is_decoded) {
+  // A reaction from a firmware node: every envelope field the signature
+  // covers has to come through, or nothing it signed can be verified.
+  meshtastic_Data d = meshtastic_Data_init_zero;
+  d.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+  d.payload.size = 1;
+  d.payload.bytes[0] = 'x';
+  d.want_response = true;
+  d.reply_id = 0x0A0B0C0Du;
+  d.emoji = 1;
+  d.has_bitfield = true;
+  d.bitfield = 0x03;
+  uint8_t data[256];
+  pb_ostream_t os = pb_ostream_from_buffer(data, sizeof(data));
+  ASSERT_TRUE(pb_encode(&os, meshtastic_Data_fields, &d));
+
+  MeshPacket packet;
+  ASSERT_TRUE(
+      MeshPayloadCodec::decodeDataMessage(data, os.bytes_written, packet));
+  ASSERT_EQ(packet.replyId, 0x0A0B0C0Du);
+  ASSERT_EQ(packet.emoji, 1u);
+  ASSERT_TRUE(packet.hasBitfield);
+  ASSERT_EQ(packet.bitfield, 0x03);
+  ASSERT_TRUE(packet.wantResponse);
+  ASSERT_EQ(packet.payloadLen, 1u);
+  ASSERT_EQ(packet.payload[0], 'x');
+}
+
+TEST(data_decodes_in_place) {
+  // receive() decodes a packet's payload into the same packet.
+  const uint8_t body[] = {7, 8, 9};
+  MeshPacket packet;
+  size_t dataLen = 0;
+  ASSERT_TRUE(MeshPayloadCodec::encodeDataMessage(
+      meshtastic_PortNum_PRIVATE_APP, body, sizeof(body), packet.payload,
+      dataLen));
+  ASSERT_TRUE(
+      MeshPayloadCodec::decodeDataMessage(packet.payload, dataLen, packet));
+  ASSERT_EQ(packet.payloadLen, sizeof(body));
+  ASSERT_EQ(memcmp(packet.payload, body, sizeof(body)), 0);
 }
 
 // Values read back from a Seeed Wio Tracker L1 running firmware 2.8.0, which
@@ -787,10 +950,12 @@ TEST(node_num_of_a_known_key_is_stable) {
 }
 
 TEST(reserved_node_nums_are_rejected) {
+  // 0 to 9 since firmware 2.8.3, which redraws a key that hashes into them.
   ASSERT_FALSE(MeshNodeId::isUsableNodeNum(0));
   ASSERT_FALSE(MeshNodeId::isUsableNodeNum(1));
-  ASSERT_FALSE(MeshNodeId::isUsableNodeNum(3));
-  ASSERT_TRUE(MeshNodeId::isUsableNodeNum(4));
+  ASSERT_FALSE(MeshNodeId::isUsableNodeNum(4));
+  ASSERT_FALSE(MeshNodeId::isUsableNodeNum(9));
+  ASSERT_TRUE(MeshNodeId::isUsableNodeNum(10));
   ASSERT_FALSE(MeshNodeId::isUsableNodeNum(BROADCAST_ADDR));
   ASSERT_TRUE(MeshNodeId::isUsableNodeNum(0x20630B93u));
 }
@@ -819,22 +984,129 @@ TEST(low_entropy_table_is_intact) {
   }
 }
 
-TEST(signable_portnums) {
-  // These four are what the firmware verifies signatures on. A first contact
-  // NodeInfo without one is dropped outright, so the node never resolves.
+TEST(signing_policy_matches_the_firmware) {
+  // Balanced and Strict sign every broadcast...
+  ASSERT_TRUE(MeshPayloadCodec::isSignable(meshtastic_PortNum_TEXT_MESSAGE_APP,
+                                           BROADCAST_ADDR));
+  ASSERT_TRUE(MeshPayloadCodec::isSignable(meshtastic_PortNum_TELEMETRY_APP,
+                                           BROADCAST_ADDR));
+  // ...and NodeInfo and position when unicast, since PKI never covers them.
   ASSERT_TRUE(
-      MeshPayloadCodec::isSignablePortNum(meshtastic_PortNum_NODEINFO_APP));
+      MeshPayloadCodec::isSignable(meshtastic_PortNum_NODEINFO_APP, 0x1234u));
   ASSERT_TRUE(
-      MeshPayloadCodec::isSignablePortNum(meshtastic_PortNum_POSITION_APP));
-  ASSERT_TRUE(
-      MeshPayloadCodec::isSignablePortNum(meshtastic_PortNum_TELEMETRY_APP));
-  ASSERT_TRUE(
-      MeshPayloadCodec::isSignablePortNum(meshtastic_PortNum_WAYPOINT_APP));
-  // Text is not signable, so it is never dropped for lacking a signature.
+      MeshPayloadCodec::isSignable(meshtastic_PortNum_POSITION_APP, 0x1234u));
+  // Other unicasts and acks are not; an ack carries its proof instead.
+  ASSERT_FALSE(MeshPayloadCodec::isSignable(meshtastic_PortNum_TEXT_MESSAGE_APP,
+                                            0x1234u));
   ASSERT_FALSE(
-      MeshPayloadCodec::isSignablePortNum(meshtastic_PortNum_TEXT_MESSAGE_APP));
-  ASSERT_FALSE(
-      MeshPayloadCodec::isSignablePortNum(meshtastic_PortNum_ROUTING_APP));
+      MeshPayloadCodec::isSignable(meshtastic_PortNum_ROUTING_APP, 0x1234u));
+  // Every hop rewrites a traceroute, so a signature could never verify.
+  ASSERT_FALSE(MeshPayloadCodec::isSignable(meshtastic_PortNum_TRACEROUTE_APP,
+                                            BROADCAST_ADDR));
+}
+
+TEST(signing_buffer_layout) {
+  // version | from | id | to | portnum | request_id | reply_id | emoji |
+  // bitfield | flags | payload, integers little endian, as firmware 2.8.1
+  // and later build it. Any other byte order verifies nowhere.
+  SignedFields f = {};
+  f.from = 0x11223344u;
+  f.id = 0x55667788u;
+  f.to = BROADCAST_ADDR;
+  f.portnum = meshtastic_PortNum_NODEINFO_APP;
+  f.requestId = 0x01020304u;
+  f.replyId = 0x0A0B0C0Du;
+  f.emoji = 1;
+  f.bitfield = 0x03;
+  f.hasBitfield = true;
+  f.wantResponse = true;
+  const uint8_t payload[] = {0xAA, 0xBB};
+
+  const uint8_t expected[] = {0x01,                   // version
+                              0x44, 0x33, 0x22, 0x11, // from
+                              0x88, 0x77, 0x66, 0x55, // id
+                              0xFF, 0xFF, 0xFF, 0xFF, // to
+                              0x04, 0x00, 0x00, 0x00, // portnum
+                              0x04, 0x03, 0x02, 0x01, // request_id
+                              0x0D, 0x0C, 0x0B, 0x0A, // reply_id
+                              0x01, 0x00, 0x00, 0x00, // emoji
+                              0x03, 0x00, 0x00, 0x00, // bitfield
+                              0x03,        // want_response | has_bitfield
+                              0xAA, 0xBB}; // payload
+  ASSERT_EQ(XEDDSA_SIGNED_HEADER_LEN, 34u);
+
+  uint8_t buf[64];
+  ASSERT_EQ(buildSigningBuffer(f, payload, sizeof(payload), buf, sizeof(buf)),
+            sizeof(expected));
+  ASSERT_EQ(memcmp(buf, expected, sizeof(expected)), 0);
+}
+
+TEST(signing_buffer_absent_bitfield_signs_as_zero) {
+  // Stripping the bitfield must not read the same as sending it empty, and a
+  // stale value behind has_bitfield = false must not leak in.
+  SignedFields f = {};
+  f.bitfield = 0xFF;
+  f.hasBitfield = false;
+  uint8_t buf[64];
+  ASSERT_EQ(buildSigningBuffer(f, nullptr, 0, buf, sizeof(buf)), 34u);
+  for (int i = 29; i < 33; i++) {
+    ASSERT_EQ(buf[i], 0x00);
+  }
+  ASSERT_EQ(buf[33], 0x00);
+
+  f.hasBitfield = true;
+  f.bitfield = 0;
+  ASSERT_EQ(buildSigningBuffer(f, nullptr, 0, buf, sizeof(buf)), 34u);
+  ASSERT_EQ(buf[33], XEDDSA_FLAG_HAS_BITFIELD);
+}
+
+TEST(signing_buffer_refuses_overflow) {
+  SignedFields f = {};
+  const uint8_t payload[8] = {0};
+  uint8_t buf[40];
+  ASSERT_EQ(buildSigningBuffer(f, payload, sizeof(payload), buf, sizeof(buf)),
+            0u);
+}
+
+TEST(signed_fields_come_from_the_packet) {
+  MeshPacket p;
+  p.header.from = 1;
+  p.header.id = 2;
+  p.header.to = 3;
+  p.portNum = meshtastic_PortNum_POSITION_APP;
+  p.requestId = 4;
+  p.replyId = 5;
+  p.emoji = 6;
+  p.bitfield = 7;
+  p.hasBitfield = true;
+  p.wantResponse = true;
+  const SignedFields f = signedFieldsOf(p);
+  ASSERT_EQ(f.from, 1u);
+  ASSERT_EQ(f.id, 2u);
+  ASSERT_EQ(f.to, 3u);
+  ASSERT_EQ(f.portnum, (uint32_t)meshtastic_PortNum_POSITION_APP);
+  ASSERT_EQ(f.requestId, 4u);
+  ASSERT_EQ(f.replyId, 5u);
+  ASSERT_EQ(f.emoji, 6u);
+  ASSERT_EQ(f.bitfield, 7);
+  ASSERT_TRUE(f.hasBitfield);
+  ASSERT_TRUE(f.wantResponse);
+}
+
+TEST(signature_field_cost_is_fixed) {
+  // sendPacket() decides whether a signature fits from this constant, so it
+  // has to be what nanopb really spends on field 10.
+  const uint8_t body[] = {1};
+  uint8_t sig[64] = {0};
+  uint8_t data[256];
+  size_t plainLen = 0;
+  size_t signedLen = 0;
+  ASSERT_TRUE(MeshPayloadCodec::encodeDataMessage(
+      meshtastic_PortNum_NODEINFO_APP, body, sizeof(body), data, plainLen));
+  ASSERT_TRUE(MeshPayloadCodec::encodeDataMessage(
+      meshtastic_PortNum_NODEINFO_APP, body, sizeof(body), data, signedLen, 0,
+      sig));
+  ASSERT_EQ(signedLen - plainLen, XEDDSA_SIGNATURE_FIELD_LEN);
 }
 
 TEST(data_carries_a_signature) {
@@ -895,7 +1167,7 @@ TEST(channel_nonce_layout) {
 }
 
 TEST(data_signature_round_trips) {
-  // verifyPayload() is worthless if the decoder drops the signature, so the
+  // verifyPacket() is worthless if the decoder drops the signature, so the
   // decode side has to hand it back exactly as encoded.
   uint8_t sig[64];
   for (int i = 0; i < 64; i++) {
@@ -909,27 +1181,18 @@ TEST(data_signature_round_trips) {
       MeshPayloadCodec::encodeDataMessage(meshtastic_PortNum_NODEINFO_APP, body,
                                           sizeof(body), data, dataLen, 0, sig));
 
-  meshtastic_PortNum portNum = meshtastic_PortNum_UNKNOWN_APP;
-  uint8_t payload[MAX_ENCRYPTED_PAYLOAD];
-  size_t payloadLen = 0;
-  PacketId requestId = 0;
-  uint8_t outSig[64];
-  bool hasSig = false;
-  ASSERT_TRUE(MeshPayloadCodec::decodeDataMessage(data, dataLen, portNum,
-                                                  payload, payloadLen,
-                                                  &requestId, outSig, &hasSig));
-  ASSERT_TRUE(hasSig);
-  ASSERT_EQ(memcmp(outSig, sig, 64), 0);
+  MeshPacket packet;
+  ASSERT_TRUE(MeshPayloadCodec::decodeDataMessage(data, dataLen, packet));
+  ASSERT_TRUE(packet.hasSignature);
+  ASSERT_EQ(memcmp(packet.signature, sig, 64), 0);
 
   // An unsigned message must not leave a stale signature behind.
   dataLen = 0;
   ASSERT_TRUE(MeshPayloadCodec::encodeDataMessage(
       meshtastic_PortNum_TEXT_MESSAGE_APP, body, sizeof(body), data, dataLen));
-  hasSig = true;
-  ASSERT_TRUE(MeshPayloadCodec::decodeDataMessage(data, dataLen, portNum,
-                                                  payload, payloadLen,
-                                                  &requestId, outSig, &hasSig));
-  ASSERT_TRUE(!hasSig);
+  ASSERT_TRUE(MeshPayloadCodec::decodeDataMessage(data, dataLen, packet));
+  ASSERT_FALSE(packet.hasSignature);
+  ASSERT_EQ(packet.signature[0], 0);
 }
 
 int main() {
@@ -960,13 +1223,25 @@ int main() {
   RUN_TEST(user_without_a_key_or_name);
 
   printf("Ack Tests:\n");
-  RUN_TEST(signable_portnums);
+  RUN_TEST(signing_policy_matches_the_firmware);
+  RUN_TEST(signing_buffer_layout);
+  RUN_TEST(signing_buffer_absent_bitfield_signs_as_zero);
+  RUN_TEST(signing_buffer_refuses_overflow);
+  RUN_TEST(signed_fields_come_from_the_packet);
+  RUN_TEST(signature_field_cost_is_fixed);
   RUN_TEST(data_carries_a_signature);
   RUN_TEST(ack_payload_round_trips);
+  RUN_TEST(empty_routing_reads_as_an_ack);
+  RUN_TEST(routing_error_is_a_nak);
   RUN_TEST(ack_is_not_confused_with_a_text_payload);
+  RUN_TEST(ack_proof_appends_and_extracts);
+  RUN_TEST(ack_proof_found_ahead_of_other_fields);
+  RUN_TEST(ack_proof_rejects_malformed);
   RUN_TEST(data_carries_the_request_id);
   RUN_TEST(data_portnum_is_not_hardcoded);
   RUN_TEST(request_id_defaults_to_zero);
+  RUN_TEST(data_envelope_is_decoded);
+  RUN_TEST(data_decodes_in_place);
 
   printf("\nMeshPacketHistory Tests:\n");
   RUN_TEST(history_first_sighting_is_not_a_duplicate);
@@ -986,6 +1261,7 @@ int main() {
   RUN_TEST(airtime_survives_a_long_idle_gap);
   RUN_TEST(slot_time_long_fast);
   RUN_TEST(slot_time_shorter_for_faster_preset);
+  RUN_TEST(slot_time_wide_lora);
 
   printf("\nMeshTypes Tests:\n");
   RUN_TEST(constants);
@@ -1018,6 +1294,9 @@ int main() {
   RUN_TEST(slot_count_rounds_like_the_firmware);
   RUN_TEST(ham_regions_are_exact_after_padding);
   RUN_TEST(eu_n_868_narrow_slots);
+  RUN_TEST(unset_region_has_no_slots);
+  RUN_TEST(explicit_slot_out_of_range_falls_back);
+  RUN_TEST(pinned_slot_beyond_a_wide_preset_falls_back);
   RUN_TEST(region_us);
   RUN_TEST(region_eu_868);
   RUN_TEST(region_lora24);

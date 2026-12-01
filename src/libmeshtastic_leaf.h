@@ -23,17 +23,25 @@ public:
   ~libmeshtastic_leaf();
 
   // The caller brings up the radio first, including LoRa CRC, which
-  // Meshtastic requires and PhysicalLayer does not expose.
+  // Meshtastic requires and PhysicalLayer does not expose. False also means
+  // no entropy: see hasEntropy() and stirEntropy() in MeshEntropy.h. A channel
+  // set before this is kept; otherwise the public default is used.
   bool begin(const MeshConfig &config, PhysicalLayer *phy);
   void end();
   void update();
 
-  bool setChannel(const uint8_t *psk, size_t pskLen, const char *name = "");
+  // aead selects an AES-CCM channel, ChannelSettings.use_aead upstream. Every
+  // node on the channel has to agree; the firmware still calls it
+  // experimental.
+  bool setChannel(const uint8_t *psk, size_t pskLen, const char *name = "",
+                  bool aead = false);
   void setDefaultChannel();
   ChannelHash getChannelHash() const;
 
-  // A keypair the mesh will accept. False means the entropy source failed and
-  // the buffers hold nothing usable. Storage is the application's job.
+  // A keypair the mesh will accept. False means there is no entropy yet, or
+  // the source failed, and the buffers hold nothing usable. Call it after
+  // begin() on a chip without a hardware generator. Storage is the
+  // application's job.
   static bool generateKeyPair(uint8_t pubKey[32], uint8_t privKey[32]);
 
   // Check a key loaded back from storage before trusting it.
@@ -67,8 +75,12 @@ public:
   uint32_t getTimeOnAir(size_t payloadLen) const;
 
   // Transmissions are refused above this share of the last hour. Defaults to
-  // the configured region's limit; 100 disables the gate.
-  void setDutyCycleLimit(float percent) { dutyCycleLimit_ = percent; }
+  // the configured region's limit; 100 disables the gate. A limit set before
+  // begin() is kept.
+  void setDutyCycleLimit(float percent) {
+    dutyCycleLimit_ = percent;
+    dutyCycleSet_ = true;
+  }
   float getDutyCycleLimit() const { return dutyCycleLimit_; }
 
   void setCarrierSense(bool enabled, uint8_t cwMin = 3, uint8_t cwMax = 8);
@@ -84,6 +96,11 @@ public:
   // stays silent makes the sender burn its retransmissions.
   void setSendAcks(bool enabled) { sendAcks_ = enabled; }
 
+  // Sign broadcasts, and NodeInfo and position, once a private key is set, as
+  // the firmware's Balanced and Strict policies do. On by default. Off
+  // matches Compatible, which a Strict node drops broadcasts from.
+  void setSigning(bool enabled) { signing_ = enabled; }
+
   // Name this node announces. Long name is truncated to 40 bytes and short to
   // 4, matching the protobuf limits.
   void setOwner(const char *longName, const char *shortName);
@@ -96,8 +113,8 @@ public:
   // refuses anything under an hour; zero stops the periodic announcement.
   void setNodeInfoInterval(uint32_t seconds);
 
-  // Zero until a public key is set, since 2.8 derives the number from the
-  // key and a node number of zero is refused by every receiver.
+  // Zero until a public key is set, since 2.8 derives the number from the key
+  // and a node number of zero is refused by every receiver.
   NodeNum getNodeNum() const { return hasPublicKey_ ? nodeNum_ : 0; }
   bool hasIdentity() const { return hasPublicKey_; }
   MeshChannel &getChannel() { return channel_; }
@@ -127,12 +144,13 @@ private:
   bool filterReceived(uint32_t nowMsec);
   void serviceTx();
   void finishTx();
-  uint32_t computeSlotTimeMsec() const;
   uint32_t computeBackoffMsec();
   uint32_t sendPacket(PacketHeader &header, meshtastic_PortNum portNum,
                       const uint8_t *payload, size_t len, PacketId requestId,
                       bool usePKI, const uint8_t *remotePubKey);
-  void handleDecoded(const MeshPacket &packet);
+  ReceiveResult decodeReceived(MeshPacket &packet);
+  void handleDecoded(MeshPacket &packet);
+  AckProof checkAckProof(const MeshPacket &packet);
   void serviceNodeInfo();
   void queueAck(NodeNum to, PacketId requestId);
   bool serviceAck();
@@ -140,6 +158,8 @@ private:
   MeshConfig config_;
   PhysicalLayer *phy_;
   MeshChannel channel_;
+  bool channelSet_;   ///< the application chose a channel, maybe before begin()
+  bool channelNamed_; ///< and named it, rather than taking the preset's name
   MeshCryptoPKI pki_;
   PKIKeyLookup pkiKeyLookup_;
   PacketCallback receiveCallback_;
@@ -154,10 +174,13 @@ private:
   MeshAirtime airtime_;
   MeshRandom rng_;
   MeshPacketHistory history_;
+  // The last want_ack send. id and to outlive the retries, so a proof on an
+  // explicit ack can still be checked after the implicit one ended them.
   PendingTx pending_;
   uint8_t reliableBroadcastAttempts_;
   uint8_t reliableUnicastAttempts_;
   bool sendAcks_;
+  bool signing_;
   NodeNum nodeNum_; ///< Derived from the public key, not configured
 
   // Identity. The key is the application's to generate and store; this is a
@@ -178,6 +201,7 @@ private:
   } ack_;
   SendResult lastSendResult_;
   float dutyCycleLimit_;
+  bool dutyCycleSet_;
   bool carrierSense_;
   uint8_t cwMin_;
   uint8_t cwMax_;
@@ -188,6 +212,7 @@ private:
   TxState txState_;
   uint8_t txBuffer_[MAX_LORA_PAYLOAD_LEN];
   size_t txLen_;
+  PacketId txId_;
   uint32_t txAirtimeMsec_;
   uint32_t backoffUntilMsec_;
   uint32_t txDeadlineMsec_;

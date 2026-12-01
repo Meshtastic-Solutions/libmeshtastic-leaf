@@ -40,6 +40,10 @@ struct RegionInfo {
   }
 
   uint32_t numSlots(float bandwidthKHz) const {
+    // UNSET is no band; its span is a placeholder.
+    if (code == REGION_UNSET) {
+      return 0;
+    }
     const float width = slotWidth(bandwidthKHz);
     if (width <= 0.0f) {
       return 0;
@@ -83,17 +87,31 @@ public:
   // djb2, as used by the firmware to pick a default frequency slot.
   static uint32_t hashName(const char *name);
 
-  // Slot the region would use for this channel name, zero based.
+  // Slot the region would use for this channel name, zero based: its pinned
+  // slot if that exists at this bandwidth, otherwise a hash of the name.
   static uint32_t getDefaultSlot(RegionCode code, ModemPreset preset,
                                  const char *channelName);
 
-  // Centre frequency for the region, preset and channel name.
-  static float getFrequency(RegionCode code, ModemPreset preset,
-                            const char *channelName);
+  // The firmware's slot precedence, zero based: a one-based slotOneBased that
+  // exists at this bandwidth, else getDefaultSlot(). Out of range falls back
+  // rather than tuning outside the band.
+  static uint32_t resolveSlot(RegionCode code, ModemPreset preset,
+                              const char *channelName, uint32_t slotOneBased);
 
-  // Centre frequency of an explicit one-based slot, as configured by a user.
+  // Centre frequency for the region, preset and channel name, honouring a
+  // one-based slot when one is given.
+  static float getFrequency(RegionCode code, ModemPreset preset,
+                            const char *channelName, uint32_t slotOneBased = 0);
+
+  // Centre frequency of an explicit one-based slot, or 0 if the region has no
+  // such slot at this preset.
   static float getFrequencyForSlot(RegionCode code, ModemPreset preset,
                                    uint32_t slotOneBased);
+
+  // Contention window slot: CAD time plus 7.6 ms of propagation, turnaround
+  // and processing. Firmware 2.8.2 sizes it on the four symbol scan SX126x and
+  // LR11x0 run below 2 GHz, and eight at 2.4 GHz.
+  static uint32_t slotTimeMsec(ModemPreset preset, bool wideLora);
 
   static const RegionInfo *getAllRegions(size_t &count);
 };
@@ -229,12 +247,14 @@ inline uint32_t MeshRegion::getDefaultSlot(RegionCode code, ModemPreset preset,
 
   const ModemParams p = getModemParams(preset, region->wideLora);
   const uint32_t slots = region->numSlots(p.bw);
+
+  // A pinned slot counts only where it exists: a wider preset than the region
+  // was planned for has fewer slots, and then the name decides.
+  if (region->overrideSlot > 0 && (uint32_t)region->overrideSlot <= slots) {
+    return (uint32_t)(region->overrideSlot - 1);
+  }
   if (slots == 0) {
     return 0;
-  }
-
-  if (region->overrideSlot > 0) {
-    return (uint32_t)(region->overrideSlot - 1);
   }
   if (region->overrideSlot == OVERRIDE_SLOT_PRESET_HASH) {
     return hashName(getPresetName(preset)) % slots;
@@ -248,14 +268,30 @@ inline uint32_t MeshRegion::getDefaultSlot(RegionCode code, ModemPreset preset,
   return hashName(name) % slots;
 }
 
+inline uint32_t MeshRegion::resolveSlot(RegionCode code, ModemPreset preset,
+                                        const char *channelName,
+                                        uint32_t slotOneBased) {
+  const RegionInfo *region = getRegion(code);
+  if (region == nullptr) {
+    return 0;
+  }
+  const ModemParams p = getModemParams(preset, region->wideLora);
+  if (slotOneBased > 0 && slotOneBased <= region->numSlots(p.bw)) {
+    return slotOneBased - 1;
+  }
+  return getDefaultSlot(code, preset, channelName);
+}
+
 inline float MeshRegion::getFrequency(RegionCode code, ModemPreset preset,
-                                      const char *channelName) {
+                                      const char *channelName,
+                                      uint32_t slotOneBased) {
   const RegionInfo *region = getRegion(code);
   if (region == nullptr) {
     return 0.0f;
   }
   const ModemParams p = getModemParams(preset, region->wideLora);
-  return region->slotFrequency(getDefaultSlot(code, preset, channelName), p.bw);
+  return region->slotFrequency(
+      resolveSlot(code, preset, channelName, slotOneBased), p.bw);
 }
 
 inline float MeshRegion::getFrequencyForSlot(RegionCode code,
@@ -266,7 +302,25 @@ inline float MeshRegion::getFrequencyForSlot(RegionCode code,
     return 0.0f;
   }
   const ModemParams p = getModemParams(preset, region->wideLora);
+  if (slotOneBased > region->numSlots(p.bw)) {
+    return 0.0f;
+  }
   return region->slotFrequency(slotOneBased - 1, p.bw);
+}
+
+inline uint32_t MeshRegion::slotTimeMsec(ModemPreset preset, bool wideLora) {
+  const ModemParams p = getModemParams(preset, wideLora);
+  const float overheadMsec = 0.2f + 0.4f + 7.0f;
+  const float symbolMsec = (float)(1UL << p.sf) / p.bw;
+
+  if (wideLora) {
+    // SX1280: CAD lasts the scanned symbols plus (2 * SF + 3) / 32 more.
+    const float cadSymbols = 8.0f + (2.0f * p.sf + 3.0f) / 32.0f;
+    return (uint32_t)(cadSymbols * symbolMsec + overheadMsec);
+  }
+  // max(2.25, symbols + 0.5): SX127x CAD is fixed at 2.25 symbols, SX126x
+  // takes the scanned symbols plus half of one.
+  return (uint32_t)(4.5f * symbolMsec + overheadMsec);
 }
 
 inline int8_t MeshRegion::getPowerLimit(RegionCode code) {

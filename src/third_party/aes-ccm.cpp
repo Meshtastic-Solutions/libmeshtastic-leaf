@@ -2,7 +2,7 @@
  * @file aes-ccm.cpp
  * @brief AES-CCM authenticated encryption implementation
  *
- * Counter with CBC-MAC (CCM) with AES for Meshtastic PKI encryption.
+ * Counter with CBC-MAC (CCM) with AES, for Meshtastic PKI and AES-CCM channels.
  *
  * Copyright (c) 2010-2012, Jouni Malinen <j@w1.fi>
  * This software may be distributed under the terms of the BSD license.
@@ -16,17 +16,23 @@ namespace libmeshtastic_leaf {
 
 #define CCM_AES_BLOCK_SIZE 16
 
-// AES context for CCM operations
-static AESSmall256 *ccmAes = nullptr;
-static size_t ccmKeyLen = 0;
+// AES context for CCM operations. PKI keys are 32 bytes; a channel key for
+// AES-CCM channels can be 16, which AESSmall256 refuses.
+static BlockCipher *ccmAes = nullptr;
 
 static void ccmAesSetKey(const uint8_t *key, size_t key_len) {
   delete ccmAes;
   ccmAes = nullptr;
-  if (key_len != 0) {
+  if (key_len == 16) {
+    ccmAes = new AESSmall128();
+  } else if (key_len == 32) {
     ccmAes = new AESSmall256();
-    ccmAes->setKey(key, key_len);
-    ccmKeyLen = key_len;
+  } else {
+    return;
+  }
+  if (!ccmAes->setKey(key, key_len)) {
+    delete ccmAes;
+    ccmAes = nullptr;
   }
 }
 
@@ -138,11 +144,13 @@ static void aes_ccm_encr(size_t L, const uint8_t *in, size_t len, uint8_t *out,
   }
 
   if (last) {
+    // Through a scratch block: writing a whole block to out would run up to
+    // 15 bytes past a partial final block.
+    uint8_t tmp[CCM_AES_BLOCK_SIZE];
     WPA_PUT_BE16(&a[CCM_AES_BLOCK_SIZE - 2], i);
-    ccmAesEncrypt(a, out);
-    // XOR zero-padded last block
+    ccmAesEncrypt(a, tmp);
     for (size_t j = 0; j < last; j++) {
-      *out++ ^= *in++;
+      out[j] = tmp[j] ^ in[j];
     }
   }
 }
@@ -185,6 +193,9 @@ int aes_ccm_ae(const uint8_t *key, size_t key_len, const uint8_t *nonce,
   }
 
   ccmAesSetKey(key, key_len);
+  if (ccmAes == nullptr) {
+    return -1;
+  }
 
   aes_ccm_auth_start(M, L, nonce, aad, aad_len, plain_len, x);
   aes_ccm_auth(plain, plain_len, x);
@@ -210,6 +221,9 @@ bool aes_ccm_ad(const uint8_t *key, size_t key_len, const uint8_t *nonce,
   }
 
   ccmAesSetKey(key, key_len);
+  if (ccmAes == nullptr) {
+    return false;
+  }
 
   // Decryption
   aes_ccm_encr_start(L, nonce, a);
@@ -222,6 +236,8 @@ bool aes_ccm_ad(const uint8_t *key, size_t key_len, const uint8_t *nonce,
   aes_ccm_auth(plain, crypt_len, x);
 
   if (constant_time_compare(x, t, M) != 0) {
+    // Plaintext that failed authentication is not handed back.
+    memset(plain, 0, crypt_len);
     return false;
   }
 

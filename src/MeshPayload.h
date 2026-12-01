@@ -15,23 +15,38 @@ public:
                                 PacketId requestId = 0,
                                 const uint8_t *signature = nullptr);
 
-  // Portnums the firmware treats as signable, dropping an unsigned one from a
-  // known signer and any unsigned first contact NodeInfo.
-  static bool isSignablePortNum(meshtastic_PortNum portNum);
+  // What the firmware signs under its Balanced and Strict policies:
+  // broadcasts, plus NodeInfo and position when unicast, since PKI never
+  // covers those two. Never a traceroute, which every hop rewrites.
+  static bool isSignable(meshtastic_PortNum portNum, NodeNum to);
 
-  // outSignature takes the 64 byte XEdDSA signature when there is one. It is
-  // not checked here; that needs a key, which is the application's to choose.
+  // Fills portNum, payload, requestId, the rest of the envelope and the
+  // signature. The signature is not checked here; that needs a key, which is
+  // the application's to choose. buffer may alias out.payload.
   static bool decodeDataMessage(const uint8_t *buffer, size_t bufLen,
-                                meshtastic_PortNum &outPortNum,
-                                uint8_t *outPayload, size_t &outPayloadLen,
-                                PacketId *outRequestId = nullptr,
-                                uint8_t *outSignature = nullptr,
-                                bool *outHasSignature = nullptr);
+                                MeshPacket &out);
 
   // An ack is a Routing message reporting success. The generated types stay in
   // the implementation so no public header includes them.
   static bool encodeRoutingAck(uint8_t *outBuffer, size_t &outLen);
-  static bool isRoutingAck(const uint8_t *payload, size_t payloadLen);
+
+  // True for a Routing message that answers a packet: isAck says whether it
+  // reports success or carries an error, a nak.
+  static bool decodeRouting(const uint8_t *payload, size_t payloadLen,
+                            bool &isAck);
+
+  // Appends Routing.ack_proof to an encoded Routing message. The proof covers
+  // the bytes before it, so they are left exactly as they are.
+  static bool appendAckProof(uint8_t *routing, size_t &routingLen,
+                             size_t capacity,
+                             const uint8_t proof[ACK_PROOF_SIZE]);
+
+  // Takes Routing.ack_proof out of a received payload, leaving in rest the
+  // bytes the proof was computed over. False if there is none, or it is
+  // malformed. rest needs room for payloadLen bytes.
+  static bool extractAckProof(const uint8_t *payload, size_t payloadLen,
+                              uint8_t proof[ACK_PROOF_SIZE], uint8_t *rest,
+                              size_t &restLen);
 
   // A User message, which is what a NodeInfo carries. publicKey may be null.
   static bool encodeUser(NodeNum nodeNum, const char *longName,

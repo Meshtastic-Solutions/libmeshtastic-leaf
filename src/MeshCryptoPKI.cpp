@@ -18,16 +18,30 @@
 
 namespace libmeshtastic_leaf {
 
-MeshCryptoPKI::MeshCryptoPKI() : hasKey_(false) {
+// RFC 7748 clamping. X25519 takes the scalar as given while the XEdDSA signing
+// key is always clamped, so clamping up front keeps the two one key.
+static void clampPrivateKey(uint8_t key[32]) {
+  key[0] &= 0xF8;
+  key[31] = (uint8_t)((key[31] & 0x7F) | 0x40);
+}
+
+MeshCryptoPKI::MeshCryptoPKI() : hasKey_(false), nextSharedKey_(0) {
   memset(signPrivateKey_, 0, sizeof(signPrivateKey_));
   memset(signPublicKey_, 0, sizeof(signPublicKey_));
   memset(privateKey_, 0, sizeof(privateKey_));
+  clearSharedKeys();
 }
 
 MeshCryptoPKI::~MeshCryptoPKI() {
   memset(privateKey_, 0, sizeof(privateKey_));
   memset(signPrivateKey_, 0, sizeof(signPrivateKey_));
   memset(signPublicKey_, 0, sizeof(signPublicKey_));
+  clearSharedKeys();
+}
+
+void MeshCryptoPKI::clearSharedKeys() {
+  memset(sharedKeys_, 0, sizeof(sharedKeys_));
+  nextSharedKey_ = 0;
 }
 
 bool MeshCryptoPKI::isUsablePublicKey(const uint8_t pubKey[32]) {
@@ -69,6 +83,14 @@ bool MeshCryptoPKI::isUsablePublicKey(const uint8_t pubKey[32]) {
 }
 
 bool MeshCryptoPKI::generateKeyPair(uint8_t pubKey[32], uint8_t privKey[32]) {
+  // Without entropy the key follows from the build, and every board flashed
+  // with it would share one identity and one private key.
+  if (!hasEntropy()) {
+    memset(pubKey, 0, 32);
+    memset(privKey, 0, 32);
+    return false;
+  }
+
   // A rejection is astronomically unlikely, so a handful of attempts is
   // plenty; exhausting them means the entropy source is broken.
   for (int attempt = 0; attempt < 8; attempt++) {
@@ -96,7 +118,11 @@ bool MeshCryptoPKI::regeneratePublicKey(uint8_t pubKey[32],
     return false;
   }
 
-  Curve25519::eval(pubKey, privKey, nullptr);
+  uint8_t clamped[32];
+  memcpy(clamped, privKey, sizeof(clamped));
+  clampPrivateKey(clamped);
+  Curve25519::eval(pubKey, clamped, nullptr);
+  memset(clamped, 0, sizeof(clamped));
 
   if (Curve25519::isWeakPoint(pubKey)) {
     memset(pubKey, 0, 32);
@@ -119,37 +145,37 @@ void MeshCryptoPKI::setPrivateKey(const uint8_t privKey[32]) {
   }
 
   memcpy(privateKey_, privKey, 32);
+  clampPrivateKey(privateKey_);
   hasKey_ = true;
+  // Every cached secret belongs to the old key.
+  clearSharedKeys();
 
   // Signing uses the Edwards form of the same key, derived once here rather
   // than on every packet.
   uint8_t curve[32];
-  memcpy(curve, privKey, 32);
+  memcpy(curve, privateKey_, 32);
   XEdDSA::priv_curve_to_ed_keys(curve, signPrivateKey_, signPublicKey_);
   memset(curve, 0, sizeof(curve));
 }
 
-bool MeshCryptoPKI::signPayload(NodeNum fromNode, PacketId packetId,
-                                uint32_t portnum, const uint8_t *payload,
-                                size_t payloadLen, uint8_t signature[64]) {
+bool MeshCryptoPKI::signPacket(const SignedFields &fields,
+                               const uint8_t *payload, size_t payloadLen,
+                               uint8_t signature[64]) {
   if (!hasKey_) {
     return false;
   }
 
-  uint8_t buf[12 + MAX_ENCRYPTED_PAYLOAD];
-  if (payloadLen > sizeof(buf) - 12) {
+  uint8_t buf[XEDDSA_SIGNED_HEADER_LEN + MAX_ENCRYPTED_PAYLOAD];
+  const size_t len =
+      buildSigningBuffer(fields, payload, payloadLen, buf, sizeof(buf));
+  if (len == 0) {
     return false;
   }
-  memcpy(buf, &fromNode, 4);
-  memcpy(buf + 4, &packetId, 4);
-  memcpy(buf + 8, &portnum, 4);
-  memcpy(buf + 12, payload, payloadLen);
 
   // XEdDSA::sign folds signature[0..31] into the nonce as the spec's random Z,
   // so it has to start with entropy rather than whatever was in the buffer.
   fillRandom(signature, 32);
-  XEdDSA::sign(signature, signPrivateKey_, signPublicKey_, buf,
-               12 + payloadLen);
+  XEdDSA::sign(signature, signPrivateKey_, signPublicKey_, buf, len);
   return true;
 }
 
@@ -168,25 +194,55 @@ static void curveToEdPublic(const uint8_t curvePub[32], uint8_t edPub[32]) {
   edPub[31] &= 0x7F;
 }
 
-bool MeshCryptoPKI::verifyPayload(const uint8_t pubKey[32], NodeNum fromNode,
-                                  PacketId packetId, uint32_t portnum,
-                                  const uint8_t *payload, size_t payloadLen,
-                                  const uint8_t signature[64]) {
-  uint8_t buf[12 + MAX_ENCRYPTED_PAYLOAD];
-  if (pubKey == nullptr || signature == nullptr ||
-      payloadLen > sizeof(buf) - 12) {
+bool MeshCryptoPKI::verifyPacket(const uint8_t pubKey[32],
+                                 const MeshPacket &packet) {
+  if (pubKey == nullptr || !packet.hasSignature) {
     return false;
   }
-  memcpy(buf, &fromNode, 4);
-  memcpy(buf + 4, &packetId, 4);
-  memcpy(buf + 8, &portnum, 4);
-  if (payloadLen > 0) {
-    memcpy(buf + 12, payload, payloadLen);
+
+  uint8_t buf[XEDDSA_SIGNED_HEADER_LEN + MAX_ENCRYPTED_PAYLOAD];
+  const size_t len = buildSigningBuffer(signedFieldsOf(packet), packet.payload,
+                                        packet.payloadLen, buf, sizeof(buf));
+  if (len == 0) {
+    return false;
   }
 
   uint8_t edPub[32];
   curveToEdPublic(pubKey, edPub);
-  return XEdDSA::verify(signature, edPub, buf, 12 + payloadLen);
+  return XEdDSA::verify(packet.signature, edPub, buf, len);
+}
+
+bool MeshCryptoPKI::computeAckProof(const uint8_t peerPublic[32],
+                                    NodeNum ackFrom, NodeNum ackTo,
+                                    PacketId requestId, const uint8_t *routing,
+                                    size_t routingLen,
+                                    uint8_t proof[ACK_PROOF_SIZE]) {
+  uint8_t sharedKey[32];
+  if (!deriveSharedKey(peerPublic, sharedKey)) {
+    return false;
+  }
+
+  // The label is domain separation, fixed length and ahead of the fixed width
+  // fields, so only the trailing Routing bytes vary.
+  uint8_t header[3 + 3 * 4];
+  memcpy(header, "ack", 3);
+  uint8_t *w = detail::putLE32(header + 3, ackFrom);
+  w = detail::putLE32(w, ackTo);
+  detail::putLE32(w, requestId);
+
+  uint8_t digest[32];
+  SHA256 mac;
+  mac.resetHMAC(sharedKey, sizeof(sharedKey));
+  mac.update(header, sizeof(header));
+  if (routing != nullptr && routingLen > 0) {
+    mac.update(routing, routingLen);
+  }
+  mac.finalizeHMAC(sharedKey, sizeof(sharedKey), digest, sizeof(digest));
+  memcpy(proof, digest, ACK_PROOF_SIZE);
+
+  memset(digest, 0, sizeof(digest));
+  memset(sharedKey, 0, sizeof(sharedKey));
+  return true;
 }
 
 bool MeshCryptoPKI::hasPrivateKey() const { return hasKey_; }
@@ -213,6 +269,14 @@ bool MeshCryptoPKI::deriveSharedKey(const uint8_t remotePublic[32],
     return false;
   }
 
+  for (uint8_t i = 0; i < SHARED_KEY_CACHE_SIZE; i++) {
+    if (sharedKeys_[i].used &&
+        memcmp(sharedKeys_[i].peer, remotePublic, 32) == 0) {
+      memcpy(sharedKey, sharedKeys_[i].key, 32);
+      return true;
+    }
+  }
+
   // dh2() consumes both buffers in place, so hand it copies.
   memcpy(sharedKey, remotePublic, 32);
 
@@ -228,6 +292,12 @@ bool MeshCryptoPKI::deriveSharedKey(const uint8_t remotePublic[32],
   memset(localPriv, 0, 32);
 
   sha256Hash(sharedKey, 32);
+
+  SharedKey &slot = sharedKeys_[nextSharedKey_];
+  memcpy(slot.peer, remotePublic, 32);
+  memcpy(slot.key, sharedKey, 32);
+  slot.used = true;
+  nextSharedKey_ = (uint8_t)((nextSharedKey_ + 1) % SHARED_KEY_CACHE_SIZE);
 
   return true;
 }

@@ -47,11 +47,11 @@ Only then does it hand the radio to `begin(config, &radio)`.
 | RF policy      | region table, region profiles, slot to frequency calculation, power clamping, preset display names |
 | Modem presets  | preset to spreading factor, bandwidth and coding rate                                              |
 | Framing        | the 16 byte header, packed and unpacked explicitly as little endian                                |
-| Channel crypto | PSK expansion, channel hash, AES-CTR with the Meshtastic nonce layout                              |
-| PKI            | X25519 to SHA256 to AES-256-CCM, and the 12 byte wire overhead                                     |
+| Channel crypto | PSK expansion, channel hash, AES-CTR or AES-CCM with the Meshtastic nonce layout                   |
+| PKI            | X25519 to SHA256 to AES-256-CCM, the 12 byte wire overhead, XEdDSA signing                         |
 | Payload        | `Data` encoding and decoding, portnum dispatch                                                     |
 | MAC            | carrier sense, contention window, airtime accounting, duty cycle gate                              |
-| Reliability    | duplicate suppression, retransmission, implicit acknowledgement                                    |
+| Reliability    | duplicate suppression, retransmission, implicit and explicit acknowledgement, ack proofs           |
 
 ### Not a leaf, never port these
 
@@ -62,9 +62,22 @@ state machine, configuration persistence, admin messages.
 ## Duplicates and acknowledgement
 
 Two structures, not one. A receive side table keyed on sender and id records
-everything heard, so a flooded packet is delivered once. A single pending send
-holds the frame of a `wantAck` transmission awaiting an answer. They hold
+every packet decoded, so a flooded packet is delivered once. A single pending
+send holds the frame of a `wantAck` transmission awaiting an answer. They hold
 different sets: the first covers every node, the second only this one.
+
+The table is consulted on the raw header but written only after a packet
+decodes. Recording every frame heard let anyone without a key flush the 64
+entries with junk and then replay a captured PKI or AES-CCM packet, or claim a
+real packet's sender and id before its relayed copy arrived. Frames from node
+0 or the broadcast address never get that far: the firmware drops both, and
+acknowledging the broadcast address would broadcast an acknowledgement for
+every relay to flood.
+
+Meshtastic has no replay counter, so a packet older than the table's window
+can still be replayed by anyone who captured it, and a channel PSK holder can
+still flush the table with packets that decode. That is the protocol's limit,
+not this library's.
 
 They meet at the implicit acknowledgement. A packet of this node's heard being
 relayed is a sighting of sender and id where the sender is this node, so the
@@ -75,12 +88,40 @@ cannot decrypt.
 Retry spacing follows the firmware: twice the airtime, a spread of contention
 slots, and a turnaround allowance. Anything sent or received in the meantime
 pushes the retry out by that packet's airtime, because an acknowledgement
-cannot arrive while the radio is busy with something else.
+cannot arrive while the radio is busy with something else. A retry that falls
+due while the previous copy is still waiting for the channel is rescheduled a
+full interval out, as firmware 2.8.3 does, rather than fired the moment that
+copy lands.
 
 An explicit acknowledgement is a `ROUTING_APP` packet carrying `Routing` with
 an error reason, and `Data.request_id` set to the original packet id. It is
 what confirms the recipient itself received a direct message, where the
-implicit one only proves the packet reached the mesh.
+implicit one only proves the packet reached the mesh. An error reason other
+than none is a nak, and it ends the retries just the same. An empty `Routing`
+counts as success, because the firmware reads it that way.
+
+A channel acknowledgement is forgeable by anyone holding the PSK, so since
+2.8.1 one can carry `Routing.ack_proof`:
+
+    ack_proof = HMAC-SHA256(SHA256(X25519(own private, peer public)),
+                            "ack" | from | to | request_id | routing)[0..8)
+
+`from` and `to` are the acknowledgement's own, integers are little endian, and
+`routing` is the encoded `Routing` without the proof, which is appended after
+it so the bytes it covers stay untouched. The secret is the PKI one, so a proof
+needs both ends to hold keys, not the original to have been PKI encrypted. Only
+the node the original went to can prove receipt, since any keyed peer can mint
+a proof that checks against its own key, so verification uses that node's key
+and gives up on an acknowledgement from anyone else. The verdict lands in
+`MeshPacket::ackProof` and changes nothing else: the firmware treats proofs as
+advisory, because a peer that lost this node's key would otherwise silence its
+acknowledgements for good.
+
+`pending_` keeps the id and destination of the last `wantAck` send after its
+retries end, so a proof that arrives after the implicit acknowledgement can
+still be checked. The firmware stops checking then, because each check is an
+X25519 a forger chooses the timing of. Here the shared key cache makes every
+check after the first against that one peer a cache hit, which bounds it.
 
 Answering one means a received packet triggers a transmission, so
 acknowledgements have a slot of their own and are serviced ahead of both an
@@ -111,12 +152,19 @@ modem preset, so the preset name is what gets hashed, and the same name feeds
 the channel hash byte in the header. Both have to match the firmware's strings
 exactly or nothing interoperates.
 
+A slot number or pinned slot counts only if it is at most `numSlots` for the
+preset's bandwidth. Past that, the next rule decides, so a preset wider than
+the one a ham region pins its slot for hashes the name instead of tuning out
+of band. UNSET has no slots and sits on the first. This is firmware 2.8.3's
+`resolveFrequencySlot()`.
+
 `numSlots` rounds to nearest, which can leave the last slot's upper edge past
 the band edge in a few regions. That is what the firmware computes, so it is
 reproduced rather than corrected.
 
 A test pins the frequencies and slots for EU_868, EU_866, EU_N_868, JP and US
-to what firmware 2.8.0 computes.
+to what firmware 2.8.0 computes, which 2.8.3 still does, and others pin the
+fallbacks above.
 
 ## Transmission
 
@@ -130,9 +178,13 @@ everything sent over the last minute gives channel utilisation, which sizes the
 contention window between `cwMin` and `cwMax`.
 
 Slot time is `max(2.25, NUM_SYM_CAD + 0.5) * 2^SF / BW` plus 7.6 ms for
-propagation, turnaround and processing. On LongFast that is about 28 ms, so an
-idle channel backs off up to about 200 ms and a saturated one up to about 7
-seconds, so staging and returning is the only workable shape for `send*()`.
+propagation, turnaround and processing. Since 2.8.2 the firmware sizes it on
+the scan each radio really runs, four symbols on SX126x, LR11x0 and LR20x0, so
+`NUM_SYM_CAD` is 4 here. At 2.4 GHz it is `8 + (2 * SF + 3) / 32` symbols,
+the fraction kept now that the firmware no longer truncates it. On LongFast
+the slot is 44 ms, so an idle channel backs off up to about 350 ms and a
+saturated one up to about 11 seconds, so staging and returning is the only
+workable shape for `send*()`.
 
 Policy that stays with the application: region choice, licensed or exempt
 status, and what to do when a send is refused.
@@ -189,8 +241,21 @@ CTR is symmetric, so encrypt and decrypt are the same operation.
 
 There is no authentication. Anyone holding the PSK can forge any packet on the
 channel, including an acknowledgement, and nothing detects a modified
-ciphertext. Only PKI traffic is authenticated, by the AES-CCM tag. This is the
-firmware's design and interoperating requires matching it.
+ciphertext. Only PKI traffic and AES-CCM channels are authenticated, by their
+tags. This is the firmware's design and interoperating requires matching it.
+
+### AES-CCM channels
+
+A channel with `use_aead` set, since firmware 2.8.1, encrypts with AES-CCM
+under the expanded PSK instead. The nonce is the channel nonce above, cut to
+13 bytes. The sender and destination node numbers, little endian, are the
+associated data, so a packet cannot be re-addressed; the hop fields are left
+out because relays rewrite them. A 12 byte tag follows the ciphertext.
+
+Its channel hash is XORed with `0xAE`, so it never matches the AES-CTR channel
+with the same name and key. There is no fallback between the two: a packet
+that fails the tag is dropped. Packets on such a channel are never signed, and
+the firmware never drops one for lacking a signature.
 
 ### PSK lengths
 
@@ -216,6 +281,14 @@ The extra nonce sits at bytes 4 to 7, over the packet id's unused high half,
 not at the end. Both ciphers build their nonce through one function, and a
 test pins the layout.
 
+An X25519 takes real time on a small MCU, and a forger can ask for one with
+every frame, so two limits apply, both the firmware's. A PKI packet is only
+decrypted when it is addressed to this node, since no other one could
+succeed. The last four shared keys are cached, matched on the whole peer key,
+so steady traffic from a peer costs one. What remains is a forger cycling
+through more than four senders the application holds keys for, each frame
+addressed to this node.
+
 Sending a direct message needs the recipient's public key alongside this
 node's private key. The recipient needs this node's public key in return,
 which it takes from the signed NodeInfo, so a node that has never announced
@@ -228,10 +301,21 @@ the CSPRNG in the Crypto library, which draws on the platform TRNG where there
 is one. On ESP32 that TRNG is `esp_random()`. Nothing calls `randomSeed()`: on
 the ESP32 core that switches the Arduino `random()` over to a weaker PRNG.
 
-`begin()` stirs sixteen bytes of radio noise into the pool. A keypair
-generated before `begin()` rests on the platform TRNG alone. On a platform the
-Crypto library has no TRNG for, stir entropy in from the sketch through
-`stirEntropy()` in `MeshEntropy.h` first.
+The Crypto library reads a hardware generator only on ESP32, ESP8266 and the
+Due. Anywhere else, nRF52, RP2040 and STM32 included, its pool starts from a
+constant tag and the build's `__TIME__ __DATE__`, which every board flashed
+with that binary shares. STM32WL counts as anywhere else: the library has a
+path for its generator but never points the handle at the peripheral or
+clocks it.
+
+So entropy is tracked. `hasEntropy()` holds on a platform with a generator, or
+once `stirEntropy()` has been handed bytes that are not all alike. `begin()`
+stirs in thirty two bytes of radio noise; a radio without a noise source, as
+SX128x and RadioLib's default are, reads back zeros, which do not count.
+`generateKeyPair()` refuses without entropy, since its key would follow from
+the build, and `begin()` fails, since packet ids and so cipher nonces would
+repeat every boot. Where the radio cannot help, the sketch stirs in the chip's
+own generator, such as the nRF52 RNG peripheral, before `begin()`.
 
 The packet id is a ten bit counter seeded from the CSPRNG at boot, with twenty
 two random bits above it. A repeated id repeats a cipher nonce.
@@ -246,9 +330,14 @@ the copy lives in RAM only.
 Generating a key belongs here even though storing one does not, because the
 mesh has rules a key must satisfy and they are easy to miss: no weak Curve25519
 point, nothing on the published low entropy list that the firmware regenerates
-on, and a CRC-32 that is neither reserved nor the broadcast address. The
-generator retries until it has one and reports failure rather than handing back
-a key the mesh will not accept.
+on, and a CRC-32 that is neither reserved nor the broadcast address. Since
+2.8.3 the reserved numbers are 0 to 9, and the firmware redraws a key that
+lands on one. The generator retries until it has one and reports failure
+rather than handing back a key the mesh will not accept.
+
+A private key is clamped before use, as the firmware does since 2.8.2. X25519
+takes the scalar as given while XEdDSA always clamps, so an unclamped key
+would otherwise agree secrets under one key and sign under another.
 
 There is therefore no node number until a key arrives. The library reports that
 rather than inventing one: `getNodeNum()` gives 0 and a send is refused with
@@ -259,27 +348,62 @@ per platform code that read the hardware identifier.
 A node announces itself with a NodeInfo carrying that key, the names, and
 `PRIVATE_HW` as the hardware model, because this is a library and not a device.
 
-That announcement has to be XEdDSA signed. A receiver seeing this node for the
-first time has no key for it, so it verifies the signature against the key
-inside the message and drops the packet if it does not check out. An unsigned
-NodeInfo is therefore never learned, and the node stays unknown however many
-messages it sends. The signature covers `[from | id | portnum | payload]`, all
-little endian, and rides in `Data.xeddsa_signature`.
-
-Only POSITION, TELEMETRY, WAYPOINT and NODEINFO are signable. Text is not, so
-it is never dropped for lacking a signature, which keeps the 64 byte signature
-out of the payload budget for ordinary messages. Every packet on a signable
-portnum is signed once a private key is set.
-
 The firmware announces every three hours and refuses to go under an hour, so
 this does the same. It is the lowest priority transmission, behind
-acknowledgements and retransmissions.
+acknowledgements and retransmissions. An announcement made on request restarts
+the interval, so the routine one does not follow right behind it.
+
+## Signatures
+
+Since firmware 2.8.1 an XEdDSA signature covers the addressing and the whole
+`Data` envelope, not just the payload, in one fixed layout:
+
+| Offset | Size | Field                                              |
+| ------ | ---- | -------------------------------------------------- |
+| 0      | 1    | version, `0x01`                                    |
+| 1      | 4    | sender node                                        |
+| 5      | 4    | packet id                                          |
+| 9      | 4    | destination node                                   |
+| 13     | 4    | portnum                                            |
+| 17     | 4    | `request_id`                                       |
+| 21     | 4    | `reply_id`                                         |
+| 25     | 4    | `emoji`                                            |
+| 29     | 4    | `bitfield`, zero when absent                       |
+| 33     | 1    | flags: bit 0 `want_response`, bit 1 bitfield given |
+| 34     | n    | payload                                            |
+
+Integers are little endian. The fixed header keeps payload bytes from being
+reread as envelope fields, and covering `to` stops a signed broadcast being
+replayed as a direct message. The hop fields and the channel are left out,
+since relays rewrite the first and the wire carries only a hash of the second.
+It rides in `Data.xeddsa_signature`. `buildSigningBuffer()` in `MeshSigning.h`
+lays it out, and a test pins the bytes.
+
+What gets signed follows the firmware's Balanced and Strict policies, from
+2.8.2: every broadcast, and NodeInfo and position when unicast, since PKI never
+carries those two. Never a traceroute, which every hop rewrites, never a PKI
+packet or one on an AES-CCM channel, which are authenticated already, and
+never when the 66 bytes the signature costs would not fit. `setSigning(false)`
+matches Compatible, which signs nothing.
+
+Every receiver checks a signature it can: a known key that fails it, or a
+first contact NodeInfo whose own key fails it, drops the packet whatever the
+policy. Under Compatible, the firmware default, unsigned packets are accepted
+and an unsigned NodeInfo is learned. Balanced keeps a known signer's name and
+role from being changed unsigned. Strict drops anything unsigned except PKI
+packets, routing packets such as acknowledgements, traceroutes and key
+verification, and anything signed by a key it has not learned yet, so a Strict
+mesh hears this node only once its signed NodeInfo is through. Firmware 2.8.0
+checks an older layout, so it drops a signed packet from this node whenever it
+can check one, starting with the NodeInfo, as it does with firmware 2.8.1 and
+later.
 
 ## Persistence
 
 The library owns RAM, the application owns flash. Node number, channel keys and
 the PKI keypair are held in memory and handed in by the caller. Nothing here
-touches NVS, EEPROM or a filesystem.
+writes to NVS, EEPROM or a filesystem. The Crypto library does: on ESP32 its
+RNG saves a seed to NVS when it starts.
 
 ## Interrupts
 
@@ -305,5 +429,5 @@ BLE and MQTT sides, none of which exist here.
 
 `Data` is trimmed out of upstream `mesh.proto` at the descriptor level by
 `bin/regen-protos.py` rather than copied, so the `protobufs` submodule stays
-the single source of truth. Only one translation unit, `MeshPacket.cpp`,
+the single source of truth. Only one translation unit, `MeshPayload.cpp`,
 includes the generated header.
