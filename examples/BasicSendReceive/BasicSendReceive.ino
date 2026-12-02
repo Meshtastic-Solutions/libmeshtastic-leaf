@@ -71,22 +71,6 @@ void setup() {
   meshConfig.radio = radioConfig;
   meshConfig.hopLimit = 3;
 
-  // A throwaway key each boot, so this is a different node each time. Real
-  // applications generate one once and keep it in NVS or EEPROM.
-  uint8_t publicKey[32], privateKey[32];
-  if (!libmeshtastic_leaf::libmeshtastic_leaf::generateKeyPair(publicKey,
-                                                               privateKey)) {
-    // Only happens if the entropy source is broken. Carrying on would
-    // give this node an identity the mesh rejects.
-    Serial.println("ERROR: could not generate a usable keypair!");
-    while (1) {
-      delay(1000);
-    }
-  }
-  mesh.setMyPublicKey(publicKey);
-  mesh.setMyPrivateKey(privateKey);
-  mesh.setOwner("Leaf Node", "Leaf");
-
   if (!mesh.begin(meshConfig, &radio)) {
     Serial.println("ERROR: Failed to initialize libmeshtastic_leaf!");
     while (1) {
@@ -95,6 +79,24 @@ void setup() {
   }
 
   mesh.setDefaultChannel();
+
+  // A throwaway key each boot, so this is a different node each time. Real
+  // applications generate one once and keep it in NVS or EEPROM. Generated
+  // after begin(), which stirs radio noise into the random pool: on a chip
+  // without a hardware generator that is the only entropy there is.
+  uint8_t publicKey[32], privateKey[32];
+  if (!libmeshtastic_leaf::libmeshtastic_leaf::generateKeyPair(publicKey,
+                                                               privateKey)) {
+    // No entropy, or a broken source. Carrying on would give this node a
+    // predictable key, or an identity the mesh rejects.
+    Serial.println("ERROR: could not generate a usable keypair!");
+    while (1) {
+      delay(1000);
+    }
+  }
+  mesh.setMyPublicKey(publicKey);
+  mesh.setMyPrivateKey(privateKey);
+  mesh.setOwner("Leaf Node", "Leaf");
 
   Serial.println("Initialization complete!");
   Serial.print("Node number: 0x");

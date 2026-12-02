@@ -37,36 +37,45 @@ bool MeshPayloadCodec::encodeDataMessage(meshtastic_PortNum portNum,
   return true;
 }
 
-bool MeshPayloadCodec::decodeDataMessage(
-    const uint8_t *buffer, size_t bufLen, meshtastic_PortNum &outPortNum,
-    uint8_t *outPayload, size_t &outPayloadLen, PacketId *outRequestId,
-    uint8_t *outSignature, bool *outHasSignature) {
+bool MeshPayloadCodec::decodeDataMessage(const uint8_t *buffer, size_t bufLen,
+                                         MeshPacket &out) {
   meshtastic_Data data = meshtastic_Data_init_zero;
 
+  // Decoded in full before anything is written to out, so buffer may be
+  // out.payload itself.
   pb_istream_t stream = pb_istream_from_buffer(buffer, bufLen);
   if (!pb_decode(&stream, meshtastic_Data_fields, &data)) {
     return false;
   }
+  static_assert(sizeof(data.payload.bytes) <= sizeof(out.payload),
+                "Data.payload must fit MeshPacket.payload");
 
-  outPortNum = data.portnum;
-  outPayloadLen = data.payload.size;
-  if (outRequestId != nullptr) {
-    *outRequestId = data.request_id;
-  }
+  out.portNum = data.portnum;
+  out.payloadLen = data.payload.size;
+  memcpy(out.payload, data.payload.bytes, data.payload.size);
+  out.requestId = data.request_id;
+  out.replyId = data.reply_id;
+  out.emoji = data.emoji;
+  out.hasBitfield = data.has_bitfield;
+  out.bitfield = data.has_bitfield ? data.bitfield : 0;
+  out.wantResponse = data.want_response;
 
-  if (outPayloadLen > 0 && outPayload != nullptr) {
-    memcpy(outPayload, data.payload.bytes, outPayloadLen);
-  }
-
-  const bool signed_ = data.xeddsa_signature.size == 64;
-  if (outHasSignature != nullptr) {
-    *outHasSignature = signed_;
-  }
-  if (signed_ && outSignature != nullptr) {
-    memcpy(outSignature, data.xeddsa_signature.bytes, 64);
+  out.hasSignature = data.xeddsa_signature.size == 64;
+  if (out.hasSignature) {
+    memcpy(out.signature, data.xeddsa_signature.bytes, 64);
+  } else {
+    memset(out.signature, 0, sizeof(out.signature));
   }
 
   return true;
+}
+
+bool MeshPayloadCodec::isSignable(meshtastic_PortNum portNum, NodeNum to) {
+  if (portNum == meshtastic_PortNum_TRACEROUTE_APP) {
+    return false;
+  }
+  return to == BROADCAST_ADDR || portNum == meshtastic_PortNum_NODEINFO_APP ||
+         portNum == meshtastic_PortNum_POSITION_APP;
 }
 
 bool MeshPayloadCodec::encodeRoutingAck(uint8_t *outBuffer, size_t &outLen) {
@@ -83,14 +92,102 @@ bool MeshPayloadCodec::encodeRoutingAck(uint8_t *outBuffer, size_t &outLen) {
   return true;
 }
 
-bool MeshPayloadCodec::isRoutingAck(const uint8_t *payload, size_t payloadLen) {
+bool MeshPayloadCodec::decodeRouting(const uint8_t *payload, size_t payloadLen,
+                                     bool &isAck) {
   meshtastic_Routing routing = meshtastic_Routing_init_zero;
   pb_istream_t stream = pb_istream_from_buffer(payload, payloadLen);
   if (!pb_decode(&stream, meshtastic_Routing_fields, &routing)) {
     return false;
   }
-  return routing.which_variant == meshtastic_Routing_error_reason_tag &&
-         routing.error_reason == meshtastic_Routing_Error_NONE;
+  // The firmware reads an empty Routing as success, so this does too.
+  if (routing.which_variant == 0) {
+    isAck = true;
+    return true;
+  }
+  if (routing.which_variant != meshtastic_Routing_error_reason_tag) {
+    return false;
+  }
+  isAck = routing.error_reason == meshtastic_Routing_Error_NONE;
+  return true;
+}
+
+static_assert(sizeof(meshtastic_Routing_ack_proof_t::bytes) == ACK_PROOF_SIZE,
+              "ACK_PROOF_SIZE must match the generated Routing.ack_proof");
+
+bool MeshPayloadCodec::appendAckProof(uint8_t *routing, size_t &routingLen,
+                                      size_t capacity,
+                                      const uint8_t proof[ACK_PROOF_SIZE]) {
+  if (routingLen > capacity) {
+    return false;
+  }
+  // Appended rather than re-encoded: the receiver cuts the field back out of
+  // the bytes as they arrived, so everything before it has to stay put.
+  pb_ostream_t stream =
+      pb_ostream_from_buffer(routing + routingLen, capacity - routingLen);
+  if (!pb_encode_tag(&stream, PB_WT_STRING, meshtastic_Routing_ack_proof_tag) ||
+      !pb_encode_string(&stream, proof, ACK_PROOF_SIZE)) {
+    return false;
+  }
+  routingLen += stream.bytes_written;
+  return true;
+}
+
+bool MeshPayloadCodec::extractAckProof(const uint8_t *payload,
+                                       size_t payloadLen,
+                                       uint8_t proof[ACK_PROOF_SIZE],
+                                       uint8_t *rest, size_t &restLen) {
+  // Walked with the parser rather than assumed to be the last field, which it
+  // stops being the day Routing gains a field 5.
+  pb_istream_t stream = pb_istream_from_buffer(payload, payloadLen);
+  size_t fieldStart = 0;
+  size_t fieldLen = 0;
+  bool found = false;
+
+  while (true) {
+    const size_t tagStart = payloadLen - stream.bytes_left;
+    uint32_t tag;
+    pb_wire_type_t wireType;
+    bool eof = false;
+    if (!pb_decode_tag(&stream, &wireType, &tag, &eof)) {
+      if (eof) {
+        break;
+      }
+      return false;
+    }
+
+    if (tag == meshtastic_Routing_ack_proof_tag && wireType == PB_WT_STRING) {
+      // Two proofs would mean two possible verdicts. Refuse both.
+      if (found) {
+        return false;
+      }
+      pb_istream_t sub;
+      if (!pb_make_string_substream(&stream, &sub)) {
+        return false;
+      }
+      if (sub.bytes_left != ACK_PROOF_SIZE ||
+          !pb_read(&sub, proof, ACK_PROOF_SIZE) ||
+          !pb_close_string_substream(&stream, &sub)) {
+        return false;
+      }
+      found = true;
+      fieldStart = tagStart;
+      fieldLen = (payloadLen - stream.bytes_left) - tagStart;
+      continue;
+    }
+
+    if (!pb_skip_field(&stream, wireType)) {
+      return false;
+    }
+  }
+
+  if (!found) {
+    return false;
+  }
+  const size_t tail = payloadLen - (fieldStart + fieldLen);
+  memcpy(rest, payload, fieldStart);
+  memcpy(rest + fieldStart, payload + fieldStart + fieldLen, tail);
+  restLen = fieldStart + tail;
+  return true;
 }
 
 bool MeshPayloadCodec::encodeUser(NodeNum nodeNum, const char *longName,
@@ -131,18 +228,6 @@ bool MeshPayloadCodec::encodeUser(NodeNum nodeNum, const char *longName,
   }
   outLen = stream.bytes_written;
   return true;
-}
-
-bool MeshPayloadCodec::isSignablePortNum(meshtastic_PortNum portNum) {
-  switch (portNum) {
-  case meshtastic_PortNum_POSITION_APP:
-  case meshtastic_PortNum_TELEMETRY_APP:
-  case meshtastic_PortNum_WAYPOINT_APP:
-  case meshtastic_PortNum_NODEINFO_APP:
-    return true;
-  default:
-    return false;
-  }
 }
 
 } // namespace libmeshtastic_leaf

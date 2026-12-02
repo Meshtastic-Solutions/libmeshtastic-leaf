@@ -66,20 +66,29 @@ bool MeshPacketCodec::encodePacket(const PacketHeader &header,
                                    const uint8_t *payload, size_t payloadLen,
                                    MeshChannel &channel, uint8_t *outBuffer,
                                    size_t &outLen) {
-  if (payloadLen > MAX_ENCRYPTED_PAYLOAD) {
+  const size_t overhead = channel.isAEAD() ? MESHTASTIC_AEAD_OVERHEAD : 0;
+  if (payloadLen + overhead > MAX_ENCRYPTED_PAYLOAD) {
     return false;
   }
 
   packHeader(header, outBuffer);
 
   uint8_t *payloadDst = outBuffer + MESHTASTIC_HEADER_LENGTH;
-  memcpy(payloadDst, payload, payloadLen);
 
-  if (channel.isEncrypted()) {
-    channel.getCrypto().encrypt(header.from, header.id, payloadDst, payloadLen);
+  if (channel.isAEAD()) {
+    if (!channel.getCrypto().encryptCCM(header.from, header.to, header.id,
+                                        payload, payloadLen, payloadDst)) {
+      return false;
+    }
+  } else {
+    memcpy(payloadDst, payload, payloadLen);
+    if (channel.isEncrypted()) {
+      channel.getCrypto().encrypt(header.from, header.id, payloadDst,
+                                  payloadLen);
+    }
   }
 
-  outLen = MESHTASTIC_HEADER_LENGTH + payloadLen;
+  outLen = MESHTASTIC_HEADER_LENGTH + payloadLen + overhead;
   return true;
 }
 
@@ -129,12 +138,23 @@ ReceiveResult MeshPacketCodec::decodePacket(const uint8_t *buffer,
     return ReceiveResult::TOO_LONG;
   }
 
-  memcpy(outPacket.payload, buffer + MESHTASTIC_HEADER_LENGTH, encryptedLen);
-  outPacket.payloadLen = encryptedLen;
+  if (channel.isAEAD()) {
+    // No fallback to CTR: the firmware refuses one on an AES-CCM channel.
+    if (!channel.getCrypto().decryptCCM(
+            outPacket.header.from, outPacket.header.to, outPacket.header.id,
+            buffer + MESHTASTIC_HEADER_LENGTH, encryptedLen,
+            outPacket.payload)) {
+      return ReceiveResult::DECRYPT_FAILED;
+    }
+    outPacket.payloadLen = encryptedLen - MESHTASTIC_AEAD_OVERHEAD;
+  } else {
+    memcpy(outPacket.payload, buffer + MESHTASTIC_HEADER_LENGTH, encryptedLen);
+    outPacket.payloadLen = encryptedLen;
 
-  if (channel.isEncrypted()) {
-    channel.getCrypto().decrypt(outPacket.header.from, outPacket.header.id,
-                                outPacket.payload, outPacket.payloadLen);
+    if (channel.isEncrypted()) {
+      channel.getCrypto().decrypt(outPacket.header.from, outPacket.header.id,
+                                  outPacket.payload, outPacket.payloadLen);
+    }
   }
 
   outPacket.isPKI = false;
@@ -163,13 +183,14 @@ ReceiveResult MeshPacketCodec::decodePacketPKI(const uint8_t *buffer,
   size_t encryptedLen = bufLen - MESHTASTIC_HEADER_LENGTH;
   const uint8_t *encryptedData = buffer + MESHTASTIC_HEADER_LENGTH;
 
-  outPacket.payloadLen = encryptedLen - MESHTASTIC_PKC_OVERHEAD;
-
   if (!pki.decrypt(outPacket.header.from, senderPubKey, outPacket.header.id,
                    encryptedData, encryptedLen, outPacket.payload)) {
     return ReceiveResult::DECRYPT_FAILED;
   }
 
+  // Only once the tag has checked out, so a failure leaves no plausible
+  // length behind.
+  outPacket.payloadLen = encryptedLen - MESHTASTIC_PKC_OVERHEAD;
   outPacket.isPKI = true;
   return ReceiveResult::OK;
 }

@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 // Only portnums.pb.h is reachable from the public headers; Data is parsed in
-// exactly one translation unit (MeshPacket.cpp).
+// exactly one translation unit (MeshPayload.cpp).
 #include "generated/meshtastic/portnums.pb.h"
 
 namespace libmeshtastic_leaf {
@@ -82,13 +82,20 @@ constexpr size_t MESHTASTIC_HEADER_LENGTH = 16;
 /// PKI encryption overhead: auth tag (8 bytes) + extraNonce (4 bytes)
 constexpr size_t MESHTASTIC_PKC_OVERHEAD = 12;
 
+/// AES-CCM channel overhead: the 12 byte auth tag
+constexpr size_t MESHTASTIC_AEAD_OVERHEAD = 12;
+
+/// Routing.ack_proof, the truncated HMAC an explicit ack can carry
+constexpr size_t ACK_PROOF_SIZE = 8;
+
 constexpr size_t MAX_ENCRYPTED_PAYLOAD =
     MAX_LORA_PAYLOAD_LEN - MESHTASTIC_HEADER_LENGTH;
 
 constexpr uint32_t BROADCAST_ADDR = 0xFFFFFFFF;
 
-/// The mesh keeps the lowest node numbers for itself.
-constexpr uint32_t NUM_RESERVED_NODE_NUMS = 4;
+/// The mesh keeps the lowest node numbers for itself, 0 to 9 since firmware
+/// 2.8.3.
+constexpr uint32_t NUM_RESERVED_NODE_NUMS = 10;
 
 /// Packet ids carry a rolling counter in the low bits, random above it.
 constexpr uint8_t ID_COUNTER_BITS = 10;
@@ -156,6 +163,15 @@ enum class SendResult {
   TOO_LONG,
   NO_CHANNEL,
   RADIO_ERROR
+};
+
+/// What the proof on an explicit ack showed. Advisory, as in the firmware: an
+/// ack stops retransmission whatever this says.
+enum class AckProof {
+  ABSENT,  ///< no proof, or not an ack for this node's last reliable unicast
+  VALID,   ///< proven to come from the node the packet was addressed to
+  INVALID, ///< a proof that does not check out: forged, or the wrong key
+  NO_KEY   ///< a proof, but no key for the recipient to check it with
 };
 
 struct Airtime {
@@ -231,15 +247,22 @@ struct MeshPacket {
   float rxSnr;               ///< Signal-to-noise ratio (dB)
   uint32_t rxTime;           ///< Reception timestamp (millis)
   PacketId requestId;        ///< the packet an ack or reply refers to
+  PacketId replyId;          ///< the message a reply or reaction refers to
+  uint32_t emoji;            ///< nonzero marks a reply as a reaction
+  uint8_t bitfield;          ///< bit 0 ok to MQTT, 1 want response, 2 bot
+  bool hasBitfield;          ///< the sender included a bitfield at all
+  bool wantResponse;         ///< the sender asks for a reply
   bool isPKI;                ///< True if PKI-encrypted
   ChannelIndex channelIndex; ///< Channel index (for channel-encrypted)
   bool hasSignature;         ///< True if signature holds an XEdDSA signature
-  uint8_t signature[64];     ///< Unverified; see MeshCryptoPKI::verifyPayload
+  uint8_t signature[64];     ///< Unverified; see MeshCryptoPKI::verifyPacket
+  AckProof ackProof;         ///< for a ROUTING_APP ack, what its proof showed
 
   MeshPacket()
       : portNum(meshtastic_PortNum_UNKNOWN_APP), payloadLen(0), rxRssi(0),
-        rxSnr(0), rxTime(0), requestId(0), isPKI(false), channelIndex(0),
-        hasSignature(false) {
+        rxSnr(0), rxTime(0), requestId(0), replyId(0), emoji(0), bitfield(0),
+        hasBitfield(false), wantResponse(false), isPKI(false), channelIndex(0),
+        hasSignature(false), ackProof(AckProof::ABSENT) {
     memset(&header, 0, sizeof(header));
     memset(payload, 0, sizeof(payload));
     memset(signature, 0, sizeof(signature));

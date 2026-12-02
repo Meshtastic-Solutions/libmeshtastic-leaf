@@ -7,10 +7,12 @@
 namespace libmeshtastic_leaf {
 
 // Sender and id of packets heard recently, so a flooded packet arrives once.
-// Fixed capacity, oldest slot reused: the window is entries, not age.
+// Fixed capacity, oldest slot reused: the window is entries, not age. The
+// receive path records a packet only once it has decoded, so a stream of
+// frames nobody can authenticate cannot flush it.
 class MeshPacketHistory {
 public:
-  static constexpr uint8_t CAPACITY = 32;
+  static constexpr uint8_t CAPACITY = 64;
 
   MeshPacketHistory() { clear(); }
 

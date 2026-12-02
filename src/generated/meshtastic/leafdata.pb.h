@@ -160,6 +160,15 @@ typedef enum _meshtastic_HardwareModel {
     meshtastic_HardwareModel_SEEED_WIO_TRACKER_L1_PRO_1W = 144,
     meshtastic_HardwareModel_MESHNOLOGY_W12 = 145,
     meshtastic_HardwareModel_MESHPAGER_X2 = 146,
+    meshtastic_HardwareModel_T_CONNECT_PRO = 147,
+    meshtastic_HardwareModel_AXIOMETA_GENESIS_MINI = 148,
+    meshtastic_HardwareModel_MAKERFABS_NOMAD_TERMINAL = 149,
+    meshtastic_HardwareModel_THINKNODE_MX = 150,
+    meshtastic_HardwareModel_NODARA = 151,
+    meshtastic_HardwareModel_HELTEC_MESH_POCKET_V2 = 152,
+    meshtastic_HardwareModel_MESHNOLOGY_W15 = 153,
+    meshtastic_HardwareModel_M5STACK_SOLAR_NODE = 154,
+    meshtastic_HardwareModel_VIRTUAL_NODE = 254,
     meshtastic_HardwareModel_PRIVATE_HW = 255
 } meshtastic_HardwareModel;
 
@@ -241,7 +250,11 @@ typedef struct _meshtastic_Data {
     /* Defaults to false. If true, then what is in the payload should be treated as an emoji like giving
  a message a heart or poop emoji. */
     uint32_t emoji;
-    /* Bitfield for extra flags. First use is to indicate that user approves the packet being uploaded to MQTT. */
+    /* Bitfield for extra flags. First use is to indicate that user approves the packet being uploaded to MQTT.
+ Bit 0 (LSB): ok_to_mqtt.
+ Bit 1: mirrors want_response.
+ Bit 2: is_automation, the packet was sent by automation (a bot or scripted tool) rather than typed
+ by a person. Set per packet by the client; self-reported, so treat it as advisory. */
     bool has_bitfield;
     uint8_t bitfield;
     /* XEdDSA signature for the payload */
@@ -322,6 +335,7 @@ typedef struct _meshtastic_RouteDiscovery {
     int8_t snr_back[8];
 } meshtastic_RouteDiscovery;
 
+typedef PB_BYTES_ARRAY_T(8) meshtastic_Routing_ack_proof_t;
 /* A Routing control Data packet handled by the routing module */
 typedef struct _meshtastic_Routing {
     pb_size_t which_variant;
@@ -334,6 +348,31 @@ typedef struct _meshtastic_Routing {
      in addition to ack.fail_id to provide details on the type of failure). */
         meshtastic_Routing_Error error_reason;
     };
+    /* Optional proof that this ack/nak was produced by the node that actually received the packet
+ identified by Data.request_id, rather than by anyone holding the channel key.
+
+ Explicit acks are usually sent on the channel, and channel traffic is encrypted but not
+ authenticated, so such an ack can be forged by any listener holding the PSK. When the
+ acknowledged packet WAS PKI encrypted, the two endpoints already share a Curve25519 secret, so
+ the receiver can prove receipt cheaply rather than signing the ack:
+
+   ack_proof = HMAC-SHA256(shared_key,
+                           "ack" | LE32(from) | LE32(to) | LE32(request_id) | routing)[0..8)
+
+ where shared_key is the same SHA256(X25519(sender_private, receiver_public)) used for PKI
+ packet encryption, and `routing` is this encoded Routing message without the ack_proof field.
+
+ Each input is load-bearing. request_id stops a captured proof being replayed against a
+ different outstanding packet. The Routing bytes stop a bit-flip turning a proven success into a
+ failure: an ack and a nak for one packet otherwise share every other input, and channel
+ encryption is CTR with no integrity check. Integers are little-endian so the value is a
+ property of the protocol rather than of the host that computed it.
+
+ Unset when no pairwise key is available, including the PKI_UNKNOWN_PUBKEY and NO_CHANNEL naks,
+ which are emitted precisely because the packet could not be decrypted. Receivers that do not
+ understand this field ignore it. It does not replace xeddsa_signature, which remains the only
+ option for traffic with no pairwise key and the only proof a third party can check. */
+    meshtastic_Routing_ack_proof_t ack_proof;
 } meshtastic_Routing;
 
 
@@ -361,11 +400,11 @@ extern "C" {
 
 /* Initializer values for message structs */
 #define meshtastic_Data_init_default             {_meshtastic_PortNum_MIN, {0, {0}}, 0, 0, 0, 0, 0, 0, false, 0, {0, {0}}}
-#define meshtastic_Routing_init_default          {0, {meshtastic_RouteDiscovery_init_default}}
+#define meshtastic_Routing_init_default          {0, {meshtastic_RouteDiscovery_init_default}, {0, {0}}}
 #define meshtastic_User_init_default             {"", "", "", {0}, _meshtastic_HardwareModel_MIN, 0, _meshtastic_Config_DeviceConfig_Role_MIN, {0, {0}}, false, 0}
 #define meshtastic_RouteDiscovery_init_default   {0, {0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0}}
 #define meshtastic_Data_init_zero                {_meshtastic_PortNum_MIN, {0, {0}}, 0, 0, 0, 0, 0, 0, false, 0, {0, {0}}}
-#define meshtastic_Routing_init_zero             {0, {meshtastic_RouteDiscovery_init_zero}}
+#define meshtastic_Routing_init_zero             {0, {meshtastic_RouteDiscovery_init_zero}, {0, {0}}}
 #define meshtastic_User_init_zero                {"", "", "", {0}, _meshtastic_HardwareModel_MIN, 0, _meshtastic_Config_DeviceConfig_Role_MIN, {0, {0}}, false, 0}
 #define meshtastic_RouteDiscovery_init_zero      {0, {0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0, 0, 0}}
 
@@ -396,6 +435,7 @@ extern "C" {
 #define meshtastic_Routing_route_request_tag     1
 #define meshtastic_Routing_route_reply_tag       2
 #define meshtastic_Routing_error_reason_tag      3
+#define meshtastic_Routing_ack_proof_tag         4
 
 /* Struct field encoding specification for nanopb */
 #define meshtastic_Data_FIELDLIST(X, a) \
@@ -415,7 +455,8 @@ X(a, STATIC,   SINGULAR, BYTES,    xeddsa_signature,  10)
 #define meshtastic_Routing_FIELDLIST(X, a) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (variant,route_request,route_request),   1) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (variant,route_reply,route_reply),   2) \
-X(a, STATIC,   ONEOF,    UENUM,    (variant,error_reason,error_reason),   3)
+X(a, STATIC,   ONEOF,    UENUM,    (variant,error_reason,error_reason),   3) \
+X(a, STATIC,   SINGULAR, BYTES,    ack_proof,         4)
 #define meshtastic_Routing_CALLBACK NULL
 #define meshtastic_Routing_DEFAULT NULL
 #define meshtastic_Routing_variant_route_request_MSGTYPE meshtastic_RouteDiscovery
@@ -457,7 +498,7 @@ extern const pb_msgdesc_t meshtastic_RouteDiscovery_msg;
 #define MESHTASTIC_MESHTASTIC_LEAFDATA_PB_H_MAX_SIZE meshtastic_Data_size
 #define meshtastic_Data_size                     335
 #define meshtastic_RouteDiscovery_size           256
-#define meshtastic_Routing_size                  259
+#define meshtastic_Routing_size                  269
 #define meshtastic_User_size                     115
 
 #ifdef __cplusplus

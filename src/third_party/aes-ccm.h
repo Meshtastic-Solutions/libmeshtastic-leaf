@@ -1,8 +1,8 @@
 /**
  * @file aes-ccm.h
- * @brief AES-CCM authenticated encryption for PKI
+ * @brief AES-CCM authenticated encryption for PKI and AES-CCM channels
  *
- * Counter with CBC-MAC (CCM) with AES for Meshtastic PKI encryption.
+ * Counter with CBC-MAC (CCM) with AES, for Meshtastic PKI and AES-CCM channels.
  * Based on the implementation from the main Meshtastic firmware.
  *
  * Copyright (c) 2010-2012, Jouni Malinen <j@w1.fi>
