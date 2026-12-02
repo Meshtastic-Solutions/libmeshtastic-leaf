@@ -23,9 +23,11 @@ constexpr bool PLATFORM_HAS_TRNG = false;
 #endif
 
 namespace detail {
-inline bool &entropyStirred() {
-  static bool stirred = false;
-  return stirred;
+// Latches once real entropy is in the pool; never cleared.
+inline bool entropyStirred(bool stirred = false) {
+  static bool seen = false;
+  seen = seen || stirred;
+  return seen;
 }
 } // namespace detail
 
@@ -67,9 +69,7 @@ inline void fillRandom(uint8_t *out, size_t len) {
 inline void stirEntropy(const uint8_t *in, size_t len) {
   ensureEntropy();
   CryptRNG.stir(in, len);
-  if (looksLikeNoise(in, len)) {
-    detail::entropyStirred() = true;
-  }
+  detail::entropyStirred(looksLikeNoise(in, len));
 }
 
 inline uint32_t randomUint32() {

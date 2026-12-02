@@ -73,7 +73,7 @@ void MeshChannel::expandPSK(const uint8_t *psk, size_t pskLen,
 
 void MeshChannel::rename(const char *name) {
   // Through a copy, so renaming to getName() does not wipe its own input.
-  char next[sizeof(name_)] = {0};
+  char next[MAX_CHANNEL_NAME_LEN + 1] = {0};
   if (name && name[0]) {
     strncpy(next, name, MAX_CHANNEL_NAME_LEN);
   }
